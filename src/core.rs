@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::os::windows::process::CommandExt;
@@ -278,6 +278,24 @@ fn segment_end(line: &str) -> Option<f64> {
     let end = tail.find(']').map(|i| &tail[..i]).unwrap_or_else(|| tail.split_whitespace().next().unwrap_or(tail));
     timestamp_seconds(end)
 }
+fn progress_percent(line: &str) -> Option<f32> {
+    let before = line.split('%').next()?;
+    if before.len() == line.len() { return None; }
+    let digits = before.trim_end().rsplit(|c: char| !c.is_ascii_digit()).next()?;
+    digits.parse::<u32>().ok().filter(|v| *v <= 100).map(|v| v as f32 / 100.0)
+}
+fn report_whisper_progress(line: &str, total: f64, base: f32, span: f32, tx: &Sender<JobUpdate>) {
+    if let Some(done) = segment_end(line) {
+        if total > 0.0 {
+            let ratio = (done / total).clamp(0.0, 1.0);
+            stage(tx, format!("识别语音 {}%  ·  {} / {}", (ratio * 100.0) as u32, clock(done), clock(total)), base + span * ratio as f32);
+        }
+    } else if let Some(ratio) = progress_percent(line) {
+        stage(tx, format!("高速识别 {}%  ·  正在读取、解码并转写", (ratio * 100.0) as u32), base + span * ratio);
+    } else if line.contains("Operation finished") {
+        log(tx, line.trim().chars().take(120).collect::<String>());
+    }
+}
 /// Run Whisper on a media file or WAV. Faster-Whisper-XXL uses PyAV and can
 /// decode the original video directly, avoiding a separate full WAV pass.
 fn run_whisper(cfg: &Config, media: &Path, outdir: &Path, total: f64, base: f32, span: f32, cancel: &AtomicBool, child_pid: &Mutex<Option<u32>>, tx: &Sender<JobUpdate>) -> Result<PathBuf, String> {
@@ -286,23 +304,31 @@ fn run_whisper(cfg: &Config, media: &Path, outdir: &Path, total: f64, base: f32,
     let mut args: Vec<String> = vec!["--model".into(), cfg.whisper_model.clone(), "--model_dir".into(), cfg.models_dir.clone(), "--language".into(), cfg.language.clone(), "--device".into(), cfg.device.clone(), "--output_format".into(), "srt".into(), "--output_dir".into(), outdir.to_string_lossy().into(), "--verbose".into(), "True".into(), "--vad_filter".into(), "True".into()];
     if cfg.recognition_mode == "fast" { args.extend(["--batched".into(), "--batch_size".into(), "4".into()]); }
     args.push(media.to_string_lossy().into());
-    stage(tx, if cfg.recognition_mode == "fast" { "加载模型并高速识别…" } else { "加载模型并识别语音…" }, base);
+    stage(tx, if cfg.recognition_mode == "fast" { "高速模式：正在读取并解码媒体，随后批量识别…" } else { "加载模型并识别语音…" }, base);
     let logpath = outdir.join("whisper.log");
     let logfile = fs::File::create(&logpath).map_err(|e| format!("无法创建 Whisper 日志：{e}"))?;
-    let mut child = Command::new(cfg.engine_exe()).current_dir(&cfg.engine_dir).args(&args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::from(logfile)).creation_flags(0x08000000).spawn().map_err(|e| format!("无法启动 Whisper：{e}"))?;
+    let mut child = Command::new(cfg.engine_exe()).current_dir(&cfg.engine_dir).args(&args).env("PYTHONUNBUFFERED", "1").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::from(logfile)).creation_flags(0x08000000).spawn().map_err(|e| format!("无法启动 Whisper：{e}"))?;
     *child_pid.lock().unwrap() = Some(child.id());
     if let Some(stdout) = child.stdout.take() {
-        let reader = BufReader::new(stdout);
-        for line in reader.split(b'\n').flatten() {
+        // Batched mode uses carriage-return progress bars; treat both CR and LF
+        // as delimiters and drain raw bytes so the pipe can never block.
+        let mut reader = BufReader::new(stdout);
+        let mut rawlog = fs::File::create(outdir.join("whisper-stdout.log")).ok();
+        let mut pending: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 2048];
+        loop {
             if cancel.load(Ordering::Relaxed) { break; }
-            let s = String::from_utf8_lossy(&line);
-            if let Some(done) = segment_end(&s) {
-                if total > 0.0 {
-                    let ratio = (done / total).clamp(0.0, 1.0);
-                    stage(tx, format!("识别语音 {}%  ·  {} / {}", (ratio * 100.0) as u32, clock(done), clock(total)), base + span * ratio as f32);
-                }
-            } else if s.contains("Operation finished") { log(tx, s.trim().chars().take(120).collect::<String>()); }
+            let n = match reader.read(&mut buf) { Ok(0) | Err(_) => break, Ok(n) => n };
+            if let Some(f) = rawlog.as_mut() { let _ = f.write_all(&buf[..n]); let _ = f.flush(); }
+            pending.extend_from_slice(&buf[..n]);
+            while let Some(pos) = pending.iter().position(|b| *b == b'\n' || *b == b'\r') {
+                let line: Vec<u8> = pending.drain(..=pos).collect();
+                let s = String::from_utf8_lossy(&line[..line.len().saturating_sub(1)]);
+                report_whisper_progress(&s, total, base, span, tx);
+            }
+            if pending.len() > 16384 { let cut = pending.len() - 8192; pending.drain(..cut); }
         }
+        if !pending.is_empty() { report_whisper_progress(&String::from_utf8_lossy(&pending), total, base, span, tx); }
     }
     let status = child.wait().map_err(|e| e.to_string())?;
     *child_pid.lock().unwrap() = None;
@@ -439,5 +465,7 @@ mod tests {
         assert_eq!(segment_end("[00:00:00.000 --> 00:01:30.500]  こんにちは"), Some(90.5));
         assert_eq!(segment_end("[01:02:03.000 --> 01:05:06.250] text"), Some(3906.25));
         assert_eq!(segment_end("not a segment"), None);
+        assert_eq!(progress_percent(" 47%|####      | 47/100 [00:10<00:11]"), Some(0.47));
+        assert_eq!(progress_percent("no percent"), None);
     }
 }
