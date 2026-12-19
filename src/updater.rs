@@ -149,7 +149,12 @@ pub fn install_dependencies<F: FnMut(String,f32)>(cfg: &Config, alias: &str, man
         let out=Command::new("tar.exe").args(["-xf"]).arg(&archive).arg("-C").arg(&stage).status().map_err(|e|e.to_string())?;if !out.success(){return Err("解压 Whisper 失败".into());}
         let root=if stage.join("faster-whisper-xxl.exe").is_file(){stage.clone()}else{let found=fs::read_dir(&stage).ok().and_then(|r|r.flatten().map(|e|e.path()).find(|p|p.join("faster-whisper-xxl.exe").is_file())).unwrap_or(stage.clone());found};
         if !root.join("faster-whisper-xxl.exe").is_file()||!root.join("ffmpeg.exe").is_file()||!root.join("_xxl_data").is_dir(){return Err("Whisper 引擎包不完整".into());}
-        if parent.exists(){let _=fs::remove_dir_all(&parent);}fs::create_dir_all(&parent).map_err(|e|e.to_string())?;fs::rename(&root,&parent).map_err(|e|e.to_string())?;let _=fs::remove_file(&archive);base_done=size;
+        if parent.exists(){fs::remove_dir_all(&parent).map_err(|e|format!("无法清理旧引擎目录：{e}"))?;}
+        // Do not pre-create `parent`: on Windows renaming a directory onto an
+        // existing directory fails with os error 5 (access denied).
+        fs::rename(&root,&parent).map_err(|e|format!("无法切换到引擎目录：{e}"))?;
+        if stage.exists(){let _=fs::remove_dir_all(&stage);}
+        let _=fs::remove_file(&archive);base_done=size;
     }
     let folder=model_meta["folder"].as_str().unwrap_or("faster-whisper-large-v3");let target=PathBuf::from(&cfg.models_dir).join(folder);fs::create_dir_all(&cfg.models_dir).map_err(|e|e.to_string())?;
     let stage=PathBuf::from(&cfg.models_dir).join(format!(".{folder}.installing"));fs::create_dir_all(&stage).map_err(|e|e.to_string())?;

@@ -1,7 +1,8 @@
 [package]
 name = "jpai-studio"
-version = "2.0.1"
+version = "2.0.2"
 edition = "2021"
+build = "build.rs"
 description = "JpAi Studio — native Rust Japanese/English video subtitle desktop app"
 license = "MIT"
 
@@ -24,3 +25,6 @@ sha2 = "=0.10.9"
 semver = "=1.0.28"
 winreg = "=0.56.0"
 windows-sys = { version = "=0.52.0", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Memory", "Win32_UI_WindowsAndMessaging", "Win32_System_Console", "Win32_System_LibraryLoader"] }
+
+[build-dependencies]
+winresource = "=0.1.34"

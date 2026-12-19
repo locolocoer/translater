@@ -28,8 +28,10 @@ pub fn dependency_root() -> PathBuf {
     }
     install_root().join("dependencies")
 }
-pub fn default_engine_dir() -> PathBuf { dependency_root().join("engines").join("Faster-Whisper-XXL") }
-pub fn default_models_dir() -> PathBuf { dependency_root().join("models") }
+/// Defaults live directly inside the application installation folder. Users can
+/// override both directories in the app's Settings page.
+pub fn default_engine_dir() -> PathBuf { install_root().join("engine") }
+pub fn default_models_dir() -> PathBuf { install_root().join("model") }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(default)]

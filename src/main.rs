@@ -449,6 +449,24 @@ fn main() -> eframe::Result<()> {
         let v = serde_json::json!({"version":VERSION,"engine_dir":cfg.engine_dir,"models_dir":cfg.models_dir,"engine_ready":cfg.engine_ready(),"model":cfg.whisper_model,"model_ready":cfg.model_ready(),"exe":std::env::current_exe().unwrap_or_default(),"config":config::config_path(),"key_set":!config::load_key().is_empty(),"models":updater::catalog().len()});
         let _ = std::fs::write(out, serde_json::to_string_pretty(&v).unwrap_or_default()); return Ok(());
     }
+    if let Some(pos) = args.iter().position(|a| a == "--install-deps-test") {
+        let log_path = args.get(pos + 1).cloned().unwrap_or_else(|| "jpai-install-log.txt".into());
+        let cfg = Config::load();
+        let alias = cfg.whisper_model.clone();
+        let result = updater::dependencies_manifest().and_then(|manifest| {
+            updater::install_dependencies(&cfg, &alias, &manifest, &AtomicBool::new(false), |msg, p| {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+                    let _ = writeln!(f, "{:3}% {}", (p * 100.0) as u32, msg);
+                }
+            })
+        });
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+            let _ = writeln!(f, "RESULT {:?}", result);
+        }
+        std::process::exit(if result.is_ok() { 0 } else { 1 });
+    }
     let options = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_inner_size([980.0, 760.0]).with_min_inner_size([860.0, 620.0]).with_title("JpAi 字幕工坊"), ..Default::default() };
     eframe::run_native("JpAi Studio", options, Box::new(|cc| Ok(Box::new(Studio::new(cc)))))
 }
@@ -471,6 +489,6 @@ mod tests {
     }
     #[test]
     fn version_and_hashes() {
-        assert_eq!(config::VERSION, "2.0.1"); assert_eq!(core::sha256(b"abc").len(), 64); assert!(updater::human_size(1073741824).contains("GB"));
+        assert_eq!(config::VERSION, "2.0.2"); assert_eq!(core::sha256(b"abc").len(), 64); assert!(updater::human_size(1073741824).contains("GB"));
     }
 }
