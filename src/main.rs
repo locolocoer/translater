@@ -495,6 +495,18 @@ fn main() -> eframe::Result<()> {
         }
         std::process::exit(if result.is_ok() { 0 } else { 1 });
     }
+    if let Some(pos) = args.iter().position(|a| a == "--extract-test") {
+        let input = args.get(pos + 1).cloned().unwrap_or_default();
+        let log_path = args.get(pos + 2).cloned().unwrap_or_else(|| "jpai-extract-log.txt".into());
+        let cfg = Config::load();
+        let work = config::app_dir().join("extract-test"); let _ = std::fs::create_dir_all(&work);
+        let (tx, rx) = mpsc::channel::<JobUpdate>();
+        let result = core::extract_audio(&cfg, Path::new(&input), &work, &AtomicBool::new(false), &Mutex::new(None), &tx);
+        let mut lines: Vec<String> = rx.try_iter().map(|u| format!("{:.3} {}", u.progress, u.message)).collect();
+        lines.push(format!("RESULT {:?}", result));
+        let _ = std::fs::write(log_path, lines.join("\n"));
+        std::process::exit(if result.is_ok() { 0 } else { 1 });
+    }
     let options = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_inner_size([980.0, 760.0]).with_min_inner_size([860.0, 620.0]).with_title("JpAi 字幕工坊"), ..Default::default() };
     eframe::run_native("JpAi Studio", options, Box::new(|cc| Ok(Box::new(Studio::new(cc)))))
 }
@@ -517,6 +529,6 @@ mod tests {
     }
     #[test]
     fn version_and_hashes() {
-        assert_eq!(config::VERSION, "2.1.0"); assert_eq!(core::sha256(b"abc").len(), 64); assert!(updater::human_size(1073741824).contains("GB"));
+        assert_eq!(config::VERSION, "2.1.1"); assert_eq!(core::sha256(b"abc").len(), 64); assert!(updater::human_size(1073741824).contains("GB"));
     }
 }

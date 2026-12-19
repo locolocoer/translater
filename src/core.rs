@@ -201,18 +201,66 @@ fn kill_tree(pid: u32) {
     let _ = Command::new("taskkill.exe").args(["/PID", &pid.to_string(), "/T", "/F"]).creation_flags(0x08000000).stdout(Stdio::null()).stderr(Stdio::null()).status();
 }
 
-fn extract_audio(cfg: &Config, input: &Path, work: &Path, cancel: &AtomicBool, child_pid: &Mutex<Option<u32>>) -> Result<PathBuf, String> {
+fn clock(seconds: f64) -> String {
+    let s = seconds.max(0.0) as u64;
+    if s >= 3600 { format!("{:02}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60) }
+    else { format!("{:02}:{:02}", s / 60, s % 60) }
+}
+fn parse_duration(text: &str) -> Option<f64> {
+    let at = text.find("Duration:")?;
+    let stamp = text[at + 9..].trim_start().split(',').next()?.trim();
+    let mut p = stamp.split(':');
+    let h: f64 = p.next()?.parse().ok()?; let m: f64 = p.next()?.parse().ok()?; let s: f64 = p.next()?.parse().ok()?;
+    Some(h * 3600.0 + m * 60.0 + s)
+}
+fn probe_duration(ffmpeg: &Path, input: &Path) -> Option<f64> {
+    let out = Command::new(ffmpeg).args(["-hide_banner", "-nostdin", "-i"]).arg(input).stdout(Stdio::null()).stderr(Stdio::piped())
+        .creation_flags(0x08000000).output().ok()?;
+    parse_duration(&String::from_utf8_lossy(&out.stderr))
+}
+pub(crate) fn extract_audio(cfg: &Config, input: &Path, work: &Path, cancel: &AtomicBool, child_pid: &Mutex<Option<u32>>, tx: &Sender<JobUpdate>) -> Result<PathBuf, String> {
     let wav = work.join("audio.wav");
+    let logpath = work.join("ffmpeg.log");
+    let total = probe_duration(&cfg.ffmpeg(), input).unwrap_or(0.0);
+    let logfile = fs::File::create(&logpath).map_err(|e| format!("无法创建 ffmpeg 日志：{e}"))?;
     let mut child = Command::new(cfg.ffmpeg()).args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i"])
-        .arg(input).args(["-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"]).arg(&wav)
-        .stdout(Stdio::null()).stderr(Stdio::piped()).creation_flags(0x08000000).spawn().map_err(|e| format!("无法启动 ffmpeg：{e}"))?;
+        .arg(input).args(["-vn", "-sn", "-dn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-progress", "pipe:1", "-nostats"]).arg(&wav)
+        .stdout(Stdio::piped()).stderr(Stdio::from(logfile)).creation_flags(0x08000000).spawn().map_err(|e| format!("无法启动 ffmpeg：{e}"))?;
     *child_pid.lock().unwrap() = Some(child.id());
+    if let Some(stdout) = child.stdout.take() {
+        let mut reader = BufReader::new(stdout);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            match reader.read_until(b'\n', &mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if cancel.load(Ordering::Relaxed) { break; }
+                    let s = String::from_utf8_lossy(&line);
+                    if let Some(v) = s.trim().strip_prefix("out_time_us=") {
+                        if let Ok(us) = v.parse::<i64>() {
+                            let done = (us.max(0) as f64) / 1_000_000.0;
+                            if total > 0.0 {
+                                let ratio = (done / total).clamp(0.0, 1.0);
+                                stage(tx, format!("提取音轨 {}%  ·  {} / {}", (ratio * 100.0) as u32, clock(done), clock(total)), 0.05 + 0.10 * ratio as f32);
+                            } else {
+                                stage(tx, format!("提取音轨  ·  已处理 {}", clock(done)), 0.08);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let status = child.wait().map_err(|e| e.to_string())?;
     *child_pid.lock().unwrap() = None;
     if cancel.load(Ordering::Relaxed) { return Err("已取消".into()); }
     if !status.success() || !wav.is_file() || fs::metadata(&wav).map(|m| m.len()).unwrap_or(0) < 3200 {
-        return Err("提取音轨失败".into());
+        let detail = fs::read_to_string(&logpath).unwrap_or_default();
+        let tail: String = detail.chars().rev().take(240).collect::<String>().chars().rev().collect();
+        return Err(format!("提取音轨失败：{}", tail.trim()));
     }
+    stage(tx, "音轨提取完成", 0.16);
     Ok(wav)
 }
 
@@ -220,9 +268,9 @@ fn transcribe(cfg: &Config, input: &Path, work: &Path, cancel: &AtomicBool, chil
     if !cfg.engine_ready() { return Err("Whisper 引擎未安装".into()); }
     if !cfg.model_ready() { return Err(format!("模型 {} 未安装", cfg.whisper_model)); }
     stage(tx, "提取音轨", 0.05);
-    let wav = extract_audio(cfg, input, work, cancel, child_pid)?;
+    let wav = extract_audio(cfg, input, work, cancel, child_pid, tx)?;
     let outdir = work.join("out"); fs::create_dir_all(&outdir).map_err(|e| e.to_string())?;
-    stage(tx, "识别语音", 0.15);
+    stage(tx, "识别语音", 0.17);
     let mut cmd = Command::new(cfg.engine_exe());
     cmd.current_dir(&cfg.engine_dir).args(["--model", &cfg.whisper_model, "--model_dir", &cfg.models_dir, "--language", &cfg.language, "--device", &cfg.device, "--output_format", "srt", "--output_dir"])
         .arg(&outdir).args(["--verbose", "True", "--vad_filter", "True"]).arg(&wav)
@@ -255,7 +303,18 @@ fn sidecar_for(input: &Path) -> Option<PathBuf> {
 pub fn run_job(input: PathBuf, cfg: Config, key: String, reuse: bool, cancel: Arc<AtomicBool>, child_pid: Arc<Mutex<Option<u32>>>, tx: Sender<JobUpdate>) -> Result<JobResult, String> {
     let started = Instant::now();
     if !input.is_file() { return Err("找不到输入文件".into()); }
-    let work = app_dir().join("temp").join(format!("job-{}", std::process::id()));
+    let temp_root = app_dir().join("temp");
+    if let Ok(items) = fs::read_dir(&temp_root) {
+        for item in items.flatten() {
+            if !item.file_name().to_string_lossy().starts_with("job-") { continue; }
+            let path = item.path();
+            let newest = fs::read_dir(&path).ok().and_then(|r| r.flatten().filter_map(|f| f.metadata().ok()?.modified().ok()).max());
+            if let Some(t) = newest {
+                if t.elapsed().map(|d| d.as_secs() > 600).unwrap_or(false) { let _ = fs::remove_dir_all(&path); }
+            }
+        }
+    }
+    let work = temp_root.join(format!("job-{}", std::process::id()));
     let _ = fs::remove_dir_all(&work); fs::create_dir_all(&work).map_err(|e| e.to_string())?;
     let direct_srt = input.extension().map(|x| x.eq_ignore_ascii_case("srt")).unwrap_or(false);
     let mut reused = false;
@@ -332,5 +391,10 @@ mod tests {
         let u = translate_user(&c, &["B".into()], &["A".into()], &["C".into()]).unwrap();
         let v: serde_json::Value = serde_json::from_str(&u).unwrap();
         assert_eq!(v["lines"][0], "B"); assert_eq!(v["context_before"][0], "A"); assert_eq!(v["context_after"][0], "C");
+    }
+    #[test]
+    fn parses_ffmpeg_duration_and_clock() {
+        assert_eq!(parse_duration("  Duration: 01:59:11.61, start: 0.000000, bitrate: 123 kb/s").map(|x| x.round()), Some(7152.0));
+        assert_eq!(clock(0.0), "00:00"); assert_eq!(clock(3599.0), "59:59"); assert_eq!(clock(7151.6), "01:59:11");
     }
 }
