@@ -8,6 +8,7 @@ venv/
 
 # Local build output
 build/
+target/
 release-files/
 dist-deps/
 *.spec

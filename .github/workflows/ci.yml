@@ -11,47 +11,44 @@ permissions:
   contents: read
 
 jobs:
-  test-and-build:
+  rust-test-build:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
-
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
-          cache-dependency-path: requirements-build.txt
-
-      - name: Install build dependencies
-        run: python -m pip install -r requirements-build.txt
-
       - name: Version consistency
         run: python tools/check_version.py
-
-      - name: Unit tests (updater, dependency installer, detection, release tools)
-        run: python -m unittest discover -s tests -t . -v
-
-      - name: Build Windows GUI
+      - name: Rust tests
+        run: cargo test --locked
+      - name: Build Rust release executable
+        run: cargo build --release --locked
+      - name: Install NSIS
         shell: pwsh
         run: |
-          python -m PyInstaller --noconfirm --clean --onefile --windowed `
-            --name "JpAi字幕工坊" `
-            --icon "dist/SubtitleTranslate - JpAi.ico" `
-            --add-data "dist/SubtitleTranslate - JpAi.ico;." `
-            --runtime-tmpdir "runtime" `
-            --collect-all customtkinter `
-            --distpath build/gui-dist --workpath build/pyinstaller `
-            src/jpai_gui.py
+          choco install nsis --no-progress -y
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $exe = Get-Item -LiteralPath "build/gui-dist/JpAi字幕工坊.exe"
-          if ($exe.Length -lt 1MB) { throw "GUI build output is unexpectedly small" }
-          Write-Host "Built $($exe.Name), $([math]::Round($exe.Length/1MB,1)) MB"
-
-      - name: Upload CI executable
+      - name: Build installation wizard
+        shell: pwsh
+        run: |
+          $version = (python tools/check_version.py).Trim()
+          $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          New-Item -ItemType Directory -Force -Path build | Out-Null
+          & $makensis /V2 "/DVERSION=$version" "/DSOURCE_EXE=$(Resolve-Path target\release\JpAiStudio.exe)" "/DSOURCE_ICO=$(Resolve-Path 'dist\SubtitleTranslate - JpAi.ico')" "/DOUT_FILE=$(Join-Path (Resolve-Path build) "JpAi-Studio-Setup-v$version.exe")" installer\JpAiStudio.nsi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem build | Select-Object Name,Length
+      - name: Upload Rust executable and installer
         uses: actions/upload-artifact@v4
         with:
-          name: JpAi-Studio-ci-${{ github.sha }}
-          path: build/gui-dist/JpAi字幕工坊.exe
-          retention-days: 7
+          name: JpAiStudio-rust-${{ github.sha }}
+          path: |
+            target/release/JpAiStudio.exe
+            build/JpAi-Studio-Setup-*.exe
           if-no-files-found: error
+          retention-days: 7

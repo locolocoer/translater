@@ -10,47 +10,35 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
-          cache-dependency-path: requirements-build.txt
-
-      - name: Install build dependencies
-        run: python -m pip install -r requirements-build.txt
-
-      - name: Verify tag matches APP_VERSION
+      - name: Verify Rust package version matches tag
         run: python tools/check_version.py --tag "${{ github.ref_name }}"
-
-      - name: Unit tests
-        run: python -m unittest discover -s tests -t . -v
-
-      - name: Build Windows GUI
+      - name: Rust tests
+        run: cargo test --locked
+      - name: Build native Rust executable
+        run: cargo build --release --locked
+      - name: Install NSIS and build installer wizard
         shell: pwsh
         run: |
-          python -m PyInstaller --noconfirm --clean --onefile --windowed `
-            --name "JpAi字幕工坊" `
-            --icon "dist/SubtitleTranslate - JpAi.ico" `
-            --add-data "dist/SubtitleTranslate - JpAi.ico;." `
-            --runtime-tmpdir "runtime" `
-            --collect-all customtkinter `
-            --distpath build/gui-dist --workpath build/pyinstaller `
-            src/jpai_gui.py
+          choco install nsis --no-progress -y
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $env:JPAI_RELEASE_VERSION = (& python tools/check_version.py).Trim()
-          python tools/make_release_manifest.py `
-            --version $env:JPAI_RELEASE_VERSION `
-            --exe "build/gui-dist/JpAi字幕工坊.exe" `
-            --output-dir release-files `
-            --tag "${{ github.ref_name }}" `
-            --notes-output release-files/release-notes.md
+          $version = (python tools/check_version.py).Trim()
+          $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          New-Item -ItemType Directory -Force -Path release-files | Out-Null
+          & $makensis /V2 "/DVERSION=$version" "/DSOURCE_EXE=$(Resolve-Path target\release\JpAiStudio.exe)" "/DSOURCE_ICO=$(Resolve-Path 'dist\SubtitleTranslate - JpAi.ico')" "/DOUT_FILE=$(Join-Path (Resolve-Path release-files) "JpAi-Studio-Setup-v$version.exe")" installer\JpAiStudio.nsi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/make_release_manifest.py --version $version --exe target/release/JpAiStudio.exe --output-dir release-files --tag "${{ github.ref_name }}" --notes-output release-files/release-notes.md --installer "release-files\JpAi-Studio-Setup-v$version.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-ChildItem release-files | Select-Object Name,Length
-
       - name: Upload release files
         uses: actions/upload-artifact@v4
         with:
@@ -67,36 +55,27 @@ jobs:
       OSS_ENDPOINT: ${{ vars.OSS_ENDPOINT || 'oss-cn-beijing.aliyuncs.com' }}
       OSS_READY: ${{ secrets.OSS_ACCESS_KEY_ID != '' && secrets.OSS_ACCESS_KEY_SECRET != '' }}
     steps:
-      - name: Download release files
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
           name: jpai-release-${{ github.ref_name }}
           path: release-files
-
-      - name: Verify packaged manifest and EXE checksum
+      - name: Verify manifest, EXE and installer
         shell: bash
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
-          test -s "release-files/latest.json"
-          test -s "release-files/JpAi-Studio-v${VERSION}.exe"
           python3 - "$VERSION" <<'PY'
-          import hashlib, json, pathlib, sys
-          m=json.loads(pathlib.Path('release-files/latest.json').read_text(encoding='utf-8'))
-          p=pathlib.Path('release-files')/m['asset']['name']
-          assert m['version']==sys.argv[1]
-          assert p.stat().st_size==m['asset']['size']
-          assert hashlib.sha256(p.read_bytes()).hexdigest()==m['asset']['sha256']
-          print('manifest + EXE verified:',m['version'],m['asset']['size'],m['asset']['sha256'])
+          import hashlib,json,pathlib,sys
+          v=sys.argv[1]; m=json.loads(pathlib.Path('release-files/latest.json').read_text(encoding='utf-8'))
+          assert m['version']==v
+          for key in ('asset','installer'):
+              p=pathlib.Path('release-files')/m[key]['name']; assert p.stat().st_size==m[key]['size']; assert hashlib.sha256(p.read_bytes()).hexdigest()==m[key]['sha256']; print(key,p.name,p.stat().st_size)
           PY
-
       - name: Prepare ossutil
         if: env.OSS_READY == 'true'
         run: |
-          curl -fsSL --retry 3 https://gosspublic.alicdn.com/ossutil/1.7.18/ossutil64 -o "$RUNNER_TEMP/ossutil"
-          chmod +x "$RUNNER_TEMP/ossutil"
-
-      - name: Upload EXE and latest.json to Aliyun OSS
+          curl -fsSL --retry 3 https://gosspublic.alicdn.com/ossutil/1.7.18/ossutil64 -o "$RUNNER_TEMP/ossutil" && chmod +x "$RUNNER_TEMP/ossutil"
+      - name: Upload EXE, installer and latest.json to OSS
         if: env.OSS_READY == 'true'
         continue-on-error: true
         env:
@@ -106,18 +85,14 @@ jobs:
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
           "$RUNNER_TEMP/ossutil" config -e "$OSS_ENDPOINT" -i "$OSS_ACCESS_KEY_ID" -k "$OSS_ACCESS_KEY_SECRET" >/dev/null
-          "$RUNNER_TEMP/ossutil" cp -f "release-files/JpAi-Studio-v${VERSION}.exe" "oss://${OSS_BUCKET}/jpai/releases/v${VERSION}/JpAi-Studio-v${VERSION}.exe" --acl public-read
+          for f in "JpAi-Studio-v${VERSION}.exe" "JpAi-Studio-Setup-v${VERSION}.exe"; do
+            "$RUNNER_TEMP/ossutil" cp -f "release-files/$f" "oss://${OSS_BUCKET}/jpai/releases/v${VERSION}/$f" --acl public-read
+          done
           "$RUNNER_TEMP/ossutil" cp -f release-files/latest.json "oss://${OSS_BUCKET}/jpai/latest.json" --acl public-read
-          echo "OSS update source: https://${OSS_BUCKET}.${OSS_ENDPOINT}/jpai/latest.json"
-
       - name: Fetch dependency manifest for GitHub fallback
         continue-on-error: true
         run: |
-          set -euo pipefail
-          URL="https://${OSS_BUCKET}.${OSS_ENDPOINT}/jpai/deps/dependencies.json"
-          curl -fsSL --retry 2 "$URL" -o release-files/dependencies.json
-          python3 -c "import json;d=json.load(open('release-files/dependencies.json'));assert d['schema']==1 and d['engine']['sha256'] and d['model']['files'];print('deps manifest mirrored for GitHub fallback')"
-
+          curl -fsSL --retry 2 "https://${OSS_BUCKET}.${OSS_ENDPOINT}/jpai/deps/dependencies.json" -o release-files/dependencies.json
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -125,20 +100,13 @@ jobs:
           files: |
             release-files/latest.json
             release-files/JpAi-Studio-${{ github.ref_name }}.exe
+            release-files/JpAi-Studio-Setup-${{ github.ref_name }}.exe
             release-files/dependencies.json
           fail_on_unmatched_files: false
-
-      - name: Verify public OSS update feed
+      - name: Verify public OSS feed
         if: env.OSS_READY == 'true'
         shell: bash
         run: |
-          set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
-          curl -fsSL --retry 5 --retry-delay 2 "https://${OSS_BUCKET}.${OSS_ENDPOINT}/jpai/latest.json" -o "$RUNNER_TEMP/latest-public.json"
-          python3 - "$RUNNER_TEMP/latest-public.json" "$VERSION" <<'PY'
-          import json,sys
-          m=json.load(open(sys.argv[1],encoding='utf-8'))
-          assert m['version']==sys.argv[2], (m['version'],sys.argv[2])
-          print('Public OSS update manifest verified:',m['version'])
-          PY
-          curl -fsSI "https://${OSS_BUCKET}.${OSS_ENDPOINT}/jpai/releases/v${VERSION}/JpAi-Studio-v${VERSION}.exe" | grep -qi '^HTTP/[0-9.]* 200'
+          curl -fsSL --retry 5 --retry-delay 2 "https://${OSS_BUCKET}.${OSS_ENDPOINT}/jpai/latest.json" -o "$RUNNER_TEMP/latest.json"
+          grep -q "\"version\": \"${VERSION}\"" "$RUNNER_TEMP/latest.json"

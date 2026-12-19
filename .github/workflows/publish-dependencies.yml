@@ -21,7 +21,7 @@ jobs:
   engine:
     name: Build & upload Faster-Whisper-XXL
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@v4
 
@@ -78,7 +78,7 @@ jobs:
   model:
     name: Download & upload faster-whisper-large-v3 (MIT)
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@v4
 
@@ -97,9 +97,9 @@ jobs:
             exit 1
           fi
 
-      - name: Download pinned Hugging Face revision with SHA-256 verification
-        timeout-minutes: 60
-        run: python3 tools/prepare_model_asset.py --out-dir "$RUNNER_TEMP/model" --meta dist-deps/model-artifact.json
+      - name: Download all 15 pinned Hugging Face models and verify hashes
+        timeout-minutes: 240
+        run: python3 tools/prepare_model_asset.py --out-dir dist-deps/models --meta dist-deps/model-artifact.json
 
       - name: Upload model metadata for manifest job
         uses: actions/upload-artifact@v4
@@ -121,14 +121,10 @@ jobs:
           OSS_ACCESS_KEY_SECRET: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
         run: |
           set -euo pipefail
-          REV=$(python3 -c "import json;print(json.load(open('assets/model.lock.json'))['revision'])")
           "$RUNNER_TEMP/ossutil" config -e "$OSS_ENDPOINT" -i "$OSS_ACCESS_KEY_ID" -k "$OSS_ACCESS_KEY_SECRET" >/dev/null
-          for file in "$RUNNER_TEMP/model"/*; do
-            name=$(basename "$file")
-            echo "Uploading model/$name ..."
-            "$RUNNER_TEMP/ossutil" cp -f "$file" "oss://${OSS_BUCKET}/jpai/deps/faster-whisper-large-v3/$REV/$name" --acl public-read
-          done
-          URL="https://${OSS_BUCKET}.${OSS_ENDPOINT}/jpai/deps/faster-whisper-large-v3/$REV/model.bin"
+          "$RUNNER_TEMP/ossutil" cp -rf dist-deps/models/ "oss://${OSS_BUCKET}/jpai/models/" --acl public-read
+          REV=$(python3 -c "import json;print(next(m['revision'] for m in json.load(open('dist-deps/model-artifact.json'))['models'] if m['alias']=='large-v3'))")
+          URL="https://${OSS_BUCKET}.${OSS_ENDPOINT}/jpai/models/faster-whisper-large-v3/$REV/model.bin"
           CODE=$(curl -sIL --retry 5 --retry-delay 2 -o /dev/null -w '%{http_code}' "$URL")
           test "$CODE" = "200"
           echo "Public model.bin verified: $URL"

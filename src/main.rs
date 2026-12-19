@@ -1,0 +1,453 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod config;
+mod core;
+mod updater;
+
+use config::{Config, VERSION};
+use core::{JobResult, JobUpdate};
+use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, FontId, RichText, Stroke, Vec2};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+use updater::{CatalogModel, UpdateOffer};
+
+const BG: Color32 = Color32::from_rgb(245, 246, 248);
+const CARD: Color32 = Color32::from_rgb(255, 255, 255);
+const BORDER: Color32 = Color32::from_rgb(228, 231, 238);
+const TEXT: Color32 = Color32::from_rgb(24, 27, 36);
+const SUB: Color32 = Color32::from_rgb(100, 108, 125);
+const ACCENT: Color32 = Color32::from_rgb(13, 122, 232);
+const ACCENT_SOFT: Color32 = Color32::from_rgb(232, 243, 254);
+const GREEN: Color32 = Color32::from_rgb(22, 130, 75);
+const GREEN_SOFT: Color32 = Color32::from_rgb(233, 247, 239);
+const RED: Color32 = Color32::from_rgb(205, 45, 61);
+const RED_SOFT: Color32 = Color32::from_rgb(253, 237, 239);
+const AMBER: Color32 = Color32::from_rgb(166, 100, 12);
+const AMBER_SOFT: Color32 = Color32::from_rgb(255, 246, 229);
+
+#[derive(Clone, Copy, PartialEq)]
+enum Page { Studio, Settings }
+
+enum Bg {
+    JobDone(Result<JobResult, String>), FilePicked(PathBuf),
+    UpdateCheck(Result<Option<UpdateOffer>, String>),
+    UpdateProgress(u64, u64, String), UpdateReady(Result<PathBuf, String>),
+    DepsLoaded(Result<serde_json::Value, String>), DepsProgress(String, f32), DepsDone(Result<(), String>),
+}
+
+struct Studio {
+    draft: Config, api_key: String, input: Option<PathBuf>, reuse: bool,
+    page: Page, running: bool, progress: f32, status: String, error: Option<String>, result: Option<JobResult>,
+    cancel: Arc<AtomicBool>, child_pid: Arc<Mutex<Option<u32>>>,
+    tx: Sender<Bg>, rx: Receiver<Bg>, job_rx: Option<Receiver<JobUpdate>>, ctx: Option<egui::Context>,
+    update_checking: bool, update_note: String, offer: Option<UpdateOffer>, show_update: bool,
+    update_busy: bool, update_progress: f32, update_status: String, update_cancel: Option<Arc<AtomicBool>>, auto_checked: bool,
+    show_deps: bool, deps_manifest: Option<serde_json::Value>, deps_busy: bool, deps_loading: bool,
+    deps_status: String, deps_progress: f32, deps_cancel: Option<Arc<AtomicBool>>, saved_note: String,
+}
+
+fn font_setup(ctx: &egui::Context) {
+    let mut defs = FontDefinitions::default();
+    for path in ["C:\\Windows\\Fonts\\msyh.ttc", "C:\\Windows\\Fonts\\msyh.ttf", "C:\\Windows\\Fonts\\simhei.ttf"] {
+        if let Ok(bytes) = std::fs::read(path) {
+            defs.font_data.insert("cjk".into(), Arc::new(FontData::from_owned(bytes)));
+            defs.families.entry(FontFamily::Proportional).or_default().insert(0, "cjk".into());
+            defs.families.entry(FontFamily::Monospace).or_default().push("cjk".into());
+            break;
+        }
+    }
+    ctx.set_fonts(defs);
+    ctx.all_styles_mut(|s| {
+        s.spacing.item_spacing = Vec2::new(10.0, 10.0);
+        s.spacing.button_padding = Vec2::new(14.0, 8.0);
+        s.spacing.interact_size = Vec2::new(44.0, 34.0);
+        s.visuals = egui::Visuals::light();
+        s.visuals.panel_fill = BG;
+        s.visuals.window_fill = CARD;
+        s.visuals.extreme_bg_color = Color32::from_rgb(243, 244, 248);
+        s.visuals.widgets.inactive.bg_fill = Color32::from_rgb(244, 245, 248);
+        s.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(244, 245, 248);
+        s.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
+        s.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(170, 195, 225));
+        s.visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
+        s.visuals.selection.bg_fill = ACCENT_SOFT;
+        s.visuals.selection.stroke = Stroke::new(1.0, ACCENT);
+        s.visuals.override_text_color = Some(TEXT);
+    });
+}
+fn card_frame() -> egui::Frame { egui::Frame::new().fill(CARD).corner_radius(14).inner_margin(18).stroke(Stroke::new(1.0, BORDER)) }
+fn title(t: &str) -> RichText { RichText::new(t).size(25.0).strong().color(TEXT) }
+fn label(t: &str) -> RichText { RichText::new(t).size(13.0).color(SUB) }
+fn primary(t: &str) -> egui::Button<'static> { egui::Button::new(RichText::new(t.to_string()).size(14.0).strong().color(Color32::WHITE)).fill(ACCENT).stroke(Stroke::NONE).corner_radius(8).min_size(Vec2::new(126.0, 38.0)) }
+fn secondary(t: &str) -> egui::Button<'static> { egui::Button::new(RichText::new(t.to_string()).size(13.0).color(TEXT)).fill(CARD).stroke(Stroke::new(1.0, BORDER)).corner_radius(8).min_size(Vec2::new(72.0, 34.0)) }
+
+impl Studio {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        font_setup(&cc.egui_ctx);
+        let draft = Config::load();
+        let api_key = config::load_key();
+        let (tx, rx) = mpsc::channel();
+        Self { draft, api_key, input: None, reuse: true, page: Page::Studio, running: false, progress: 0.0, status: String::new(), error: None,
+            result: None, cancel: Arc::new(AtomicBool::new(false)), child_pid: Arc::new(Mutex::new(None)), tx, rx, job_rx: None, ctx: Some(cc.egui_ctx.clone()),
+            update_checking: false, update_note: String::new(), offer: None, show_update: false, update_busy: false, update_progress: 0.0,
+            update_status: String::new(), update_cancel: None, auto_checked: false, show_deps: false, deps_manifest: None, deps_busy: false,
+            deps_loading: false, deps_status: String::new(), deps_progress: 0.0, deps_cancel: None, saved_note: String::new() }
+    }
+    fn model_alias(&self) -> String { self.draft.whisper_model.clone() }
+    fn selected_model(&self) -> Option<CatalogModel> { updater::catalog().into_iter().find(|m| m.alias() == self.draft.whisper_model) }
+    fn needs_deps(&self) -> bool { !self.draft.engine_ready() || !self.draft.model_ready() }
+    fn save_config(&mut self) {
+        self.draft.language = self.selected_model().map(|m| if m.supports_japanese { "ja".into() } else { "en".into() }).unwrap_or_else(|| "ja".into());
+        if let Err(e) = self.draft.save() { self.error = Some(e); }
+        if let Err(e) = config::save_key(&self.api_key) { self.error = Some(e); }
+    }
+    fn schedule_repaint(&self, ctx: &egui::Context) { ctx.request_repaint_after(Duration::from_millis(120)); }
+    fn start_check(&mut self, manual: bool) {
+        if self.update_checking || self.update_busy { return; }
+        self.update_checking = true; if manual { self.update_note = "正在检查…".into(); }
+        let tx = self.tx.clone(); let ctx = self.ctx.clone().unwrap();
+        thread::spawn(move || { let r = updater::check_update().map(|v| v.as_ref().and_then(updater::update_offer_from)); let _ = tx.send(Bg::UpdateCheck(r)); ctx.request_repaint(); });
+    }
+    fn start_update(&mut self) {
+        let Some(offer) = self.offer.clone() else { return; };
+        if self.update_busy { return; }
+        self.update_busy = true; self.update_progress = 0.0; self.update_status = "正在连接…".into();
+        let cancel = Arc::new(AtomicBool::new(false)); self.update_cancel = Some(cancel.clone());
+        let tx = self.tx.clone(); let ctx = self.ctx.clone().unwrap();
+        thread::spawn(move || {
+            let r = updater::download_update(&offer, &cancel, |done, total, msg| { let _ = tx.send(Bg::UpdateProgress(done, total, msg)); ctx.request_repaint(); });
+            let _ = tx.send(Bg::UpdateReady(r)); ctx.request_repaint();
+        });
+    }
+    fn load_deps(&mut self) {
+        if self.deps_loading { return; }
+        self.deps_loading = true; self.deps_status = "正在读取组件清单…".into(); self.show_deps = true;
+        let tx = self.tx.clone(); let ctx = self.ctx.clone().unwrap();
+        thread::spawn(move || { let r = updater::dependencies_manifest(); let _ = tx.send(Bg::DepsLoaded(r)); ctx.request_repaint(); });
+    }
+    fn start_deps(&mut self) {
+        if self.deps_busy { return; }
+        let Some(manifest) = self.deps_manifest.clone() else { return; };
+        self.deps_busy = true; self.deps_progress = 0.0; self.deps_status = "准备下载…".into();
+        let cancel = Arc::new(AtomicBool::new(false)); self.deps_cancel = Some(cancel.clone());
+        let cfg = self.draft.clone(); let alias = self.model_alias(); let tx = self.tx.clone(); let ctx = self.ctx.clone().unwrap();
+        thread::spawn(move || {
+            let r = updater::install_dependencies(&cfg, &alias, &manifest, &cancel, |msg, p| { let _ = tx.send(Bg::DepsProgress(msg, p)); ctx.request_repaint(); });
+            let _ = tx.send(Bg::DepsDone(r)); ctx.request_repaint();
+        });
+    }
+    fn pick_video(&self) {
+        let tx = self.tx.clone(); let ctx = self.ctx.clone().unwrap();
+        thread::spawn(move || {
+            let script = "Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.OpenFileDialog; $d.Filter='视频或字幕|*.mp4;*.mkv;*.mov;*.avi;*.wmv;*.ts;*.m2ts;*.webm;*.srt|所有文件|*.*'; if($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK){[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); [Console]::Out.Write($d.FileName)}";
+            let out = std::process::Command::new("powershell.exe").args(["-NoProfile", "-STA", "-Command", script]).stderr(std::process::Stdio::null()).output();
+            if let Ok(o) = out { let s = String::from_utf8_lossy(&o.stdout).trim().trim_matches('\u{feff}').to_string(); if !s.is_empty() { let _ = tx.send(Bg::FilePicked(PathBuf::from(s))); } }
+            ctx.request_repaint();
+        });
+    }
+    fn start_job(&mut self) {
+        if self.running { return; }
+        let Some(input) = self.input.clone() else { self.error = Some("请选择视频或字幕".into()); return; };
+        if self.needs_deps() { self.error = Some("请先安装缺少的识别组件".into()); self.load_deps(); return; }
+        if self.api_key.trim().is_empty() { self.error = Some("请先在设置中填写 DeepSeek API Key".into()); return; }
+        self.save_config(); if self.error.is_some() { return; }
+        self.running = true; self.progress = 0.0; self.error = None; self.result = None; self.status = "准备中".into();
+        self.cancel.store(false, Ordering::Relaxed);
+        let cfg = self.draft.clone(); let key = self.api_key.trim().to_string(); let reuse = self.reuse;
+        let cancel = self.cancel.clone(); let child_pid = self.child_pid.clone(); let tx = self.tx.clone(); let ctx = self.ctx.clone().unwrap();
+        let (jtx, jrx) = mpsc::channel::<JobUpdate>(); self.job_rx = Some(jrx);
+        thread::spawn(move || {
+            let result = core::run_job(input, cfg, key, reuse, cancel, child_pid, jtx);
+            let _ = tx.send(Bg::JobDone(result)); ctx.request_repaint();
+        });
+    }
+    fn cancel_job(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        if let Some(pid) = *self.child_pid.lock().unwrap() { let _ = std::process::Command::new("taskkill.exe").args(["/PID", &pid.to_string(), "/T", "/F"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status(); }
+        self.status = "正在取消…".into();
+    }
+    fn handle_bg(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.job_rx {
+            while let Ok(JobUpdate { kind, message, progress }) = rx.try_recv() {
+                if kind == "stage" { self.status = message; self.progress = progress; } else if kind == "log" { self.status = message; }
+            }
+        }
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                Bg::FilePicked(p) => { self.input = Some(p); self.error = None; self.result = None; }
+                Bg::JobDone(result) => {
+                    self.job_rx = None;
+                    self.running = false; self.progress = 1.0;
+                    match result { Ok(r) => { self.status = format!("完成 · {} 条 · {:.1} 秒", r.cues, r.seconds); self.result = Some(r); },
+                        Err(e) if e == "已取消" => { self.status = "已取消".into(); self.progress = 0.0; },
+                        Err(e) => { self.error = Some(e); self.status = String::new(); self.progress = 0.0; } }
+                }
+                Bg::UpdateCheck(r) => {
+                    self.update_checking = false;
+                    match r { Ok(Some(o)) => { self.offer = Some(o); self.update_note = "发现新版本".into(); self.show_update = true; },
+                        Ok(None) => { self.update_note = "已是最新".into(); }, Err(e) => { self.update_note = if self.show_update { format!("检查失败：{e}") } else { "检查失败".into() }; } }
+                }
+                Bg::UpdateProgress(done, total, msg) => { self.update_progress = if total > 0 { done as f32 / total as f32 } else { 0.0 }; self.update_status = format!("{msg}  {} / {}", updater::human_size(done), updater::human_size(total)); }
+                Bg::UpdateReady(r) => {
+                    self.update_busy = false;
+                    match r { Ok(path) => match updater::launch_updater(&std::env::current_exe().unwrap_or_default(), &path) {
+                            Ok(_) => { ctx.send_viewport_cmd(egui::ViewportCommand::Close); },
+                            Err(e) => self.update_status = format!("无法启动更新：{e}"), },
+                        Err(e) => self.update_status = e }
+                }
+                Bg::DepsLoaded(r) => {
+                    self.deps_loading = false;
+                    match r { Ok(v) => { self.deps_manifest = Some(v); self.deps_status = String::new(); }, Err(e) => self.deps_status = format!("读取失败：{e}") }
+                }
+                Bg::DepsProgress(msg, p) => { self.deps_status = msg; self.deps_progress = p; }
+                Bg::DepsDone(r) => {
+                    self.deps_busy = false;
+                    match r { Ok(()) => { self.deps_progress = 1.0; self.deps_status = "安装完成".into(); self.deps_manifest = None; self.show_deps = false; self.draft = Config { engine_dir: self.draft.engine_dir.clone(), models_dir: self.draft.models_dir.clone(), ..self.draft.clone() }; self.save_config(); },
+                        Err(e) if e == "已取消" => self.deps_status = "已取消".into(), Err(e) => self.deps_status = format!("安装失败：{e}") }
+                }
+            }
+        }
+    }
+    fn sidebar(&mut self, root: &mut egui::Ui) {
+        egui::Panel::left("sidebar").exact_size(168.0).frame(egui::Frame::new().fill(Color32::from_rgb(251, 251, 253)).inner_margin(egui::Margin::symmetric(14, 18))).show(root, |ui| {
+            ui.horizontal(|ui| {
+                egui::Frame::new().fill(ACCENT).corner_radius(10).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| { ui.label(RichText::new("译").size(18.0).strong().color(Color32::WHITE)); });
+                ui.vertical(|ui| { ui.label(RichText::new("JpAi").size(17.0).strong()); ui.label(RichText::new("字幕工坊").size(11.0).color(SUB)); });
+            });
+            ui.add_space(26.0);
+            for (page, text) in [(Page::Studio, "生成字幕"), (Page::Settings, "设置")] {
+                let selected = self.page == page;
+                let b = egui::Button::new(RichText::new(text).size(14.0).color(if selected { ACCENT } else { SUB })).fill(if selected { ACCENT_SOFT } else { Color32::TRANSPARENT }).stroke(Stroke::NONE).corner_radius(8).min_size(Vec2::new(140.0, 36.0));
+                if ui.add(b).clicked() { self.page = page; self.saved_note.clear(); }
+            }
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("v{VERSION}")).size(11.0).color(SUB));
+                    if ui.add(egui::Button::new(RichText::new("检查更新").size(11.0).color(ACCENT)).fill(Color32::TRANSPARENT).stroke(Stroke::NONE)).clicked() { self.start_check(true); }
+                });
+                ui.label(RichText::new(&self.update_note).size(11.0).color(ACCENT));
+                ui.add_space(8.0);
+                if let Some(o) = &self.offer {
+                    if ui.add(egui::Button::new(RichText::new(format!("更新 v{}", o.version)).size(12.0).color(GREEN)).fill(GREEN_SOFT).stroke(Stroke::NONE).corner_radius(7)).clicked() { self.show_update = true; }
+                }
+            });
+        });
+    }
+    fn model_combo(&mut self, ui: &mut egui::Ui) {
+        let current = self.selected_model().map(|m| m.display()).unwrap_or_else(|| self.draft.whisper_model.clone());
+        let mut chosen: Option<CatalogModel> = None;
+        egui::ComboBox::from_id_salt("model-combo").selected_text(current).width(ui.available_width().min(430.0)).show_ui(ui, |ui| {
+            for m in updater::catalog() {
+                if ui.selectable_label(self.draft.whisper_model == m.alias(), m.display()).clicked() { chosen = Some(m); }
+            }
+        });
+        if let Some(m) = chosen { self.draft.whisper_model = m.alias(); self.draft.language = if m.supports_japanese { "ja".into() } else { "en".into() }; self.save_config(); }
+    }
+    fn studio_page(&mut self, ui: &mut egui::Ui) {
+        ui.label(title("生成字幕"));
+        ui.add_space(6.0);
+        if self.needs_deps() {
+            let (missing_engine, missing_model) = (!self.draft.engine_ready(), !self.draft.model_ready());
+            let msg = match (missing_engine, missing_model) { (true, true) => "缺少 Whisper 和识别模型", (true, false) => "缺少 Whisper", _ => "缺少识别模型" };
+            egui::Frame::new().fill(AMBER_SOFT).corner_radius(10).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
+                ui.horizontal(|ui| { ui.label(RichText::new(msg).color(AMBER).size(13.0).strong()); ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { if ui.add(primary("安装")).clicked() { self.load_deps(); } }); });
+            });
+            ui.add_space(4.0);
+        }
+        card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(label("视频"));
+            ui.add_space(2.0);
+            if let Some(p) = &self.input {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| { ui.label(RichText::new(p.file_name().unwrap_or_default().to_string_lossy()).size(15.0).strong()); ui.label(RichText::new(p.to_string_lossy()).size(11.0).color(SUB)); });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { if ui.add(secondary("更换")).clicked() { self.pick_video(); } });
+                });
+                let p = self.input.as_ref().unwrap();
+                if p.extension().map(|x| x.eq_ignore_ascii_case("srt")).unwrap_or(false) {
+                    ui.label(RichText::new("使用所选字幕文件").size(12.0).color(GREEN));
+                } else if let Some(side) = sidecar(p) {
+                    ui.label(RichText::new(format!("已找到 {}", side.file_name().unwrap_or_default().to_string_lossy())).size(12.0).color(GREEN));
+                    ui.checkbox(&mut self.reuse, RichText::new("复用已有字幕").size(12.0));
+                }
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("选择日语视频或字幕").size(14.0).color(SUB));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { if ui.add(primary("浏览")).clicked() { self.pick_video(); } });
+                });
+            }
+        });
+        ui.add_space(10.0);
+        card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(label("输出"));
+            ui.horizontal(|ui| {
+                for (v, t) in [("zh", "中文"), ("bilingual", "双语"), ("both", "两者")] {
+                    if ui.selectable_value(&mut self.draft.format, v.to_string(), t).changed() { self.save_config(); }
+                }
+            });
+            ui.add_space(6.0);
+            ui.label(label("识别模型"));
+            self.model_combo(ui);
+            if let Some(m) = self.selected_model() { if !m.supports_japanese { ui.label(RichText::new("此模型仅识别英文").size(11.0).color(AMBER)); } }
+        });
+        ui.add_space(12.0);
+        if self.running {
+            ui.add(egui::ProgressBar::new(self.progress.clamp(0.0, 1.0)).desired_width(ui.available_width()).fill(ACCENT).text(format!("{}   {}%", self.status, (self.progress * 100.0) as u32)));
+            ui.add_space(4.0);
+            if ui.add(secondary("取消")).clicked() { self.cancel_job(); }
+        } else if ui.add(primary(if self.result.is_some() { "重新生成" } else { "开始生成" })).clicked() { self.start_job(); }
+        if let Some(err) = &self.error { ui.add_space(6.0); ui.label(RichText::new(err).size(13.0).color(RED)); }
+        if let Some(r) = &self.result {
+            ui.add_space(10.0);
+            egui::Frame::new().fill(GREEN_SOFT).corner_radius(12).inner_margin(14).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("已生成 {} 条 · {:.1}s", r.cues, r.seconds)).size(13.0).color(GREEN).strong());
+                    if r.cache_hits > 0 { ui.label(RichText::new(format!("缓存 {}", r.cache_hits)).size(12.0).color(SUB)); }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        for o in r.outputs.iter().rev() { if ui.add(secondary(&o.label)).clicked() { reveal(&o.path); } }
+                    });
+                });
+            });
+        }
+        if self.page == Page::Studio && self.auto_checked == false { self.auto_checked = true; if self.draft.auto_check_updates { self.start_check(false); } }
+    }
+    fn settings_page(&mut self, ui: &mut egui::Ui) {
+        ui.label(title("设置"));
+        ui.add_space(6.0);
+        card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("DeepSeek").size(15.0).strong());
+            egui::Grid::new("api-grid").num_columns(2).spacing([18.0, 10.0]).show(ui, |ui| {
+                ui.label(label("API Key")); ui.add(egui::TextEdit::singleline(&mut self.api_key).password(true).hint_text("sk-…").desired_width(430.0)); ui.end_row();
+                ui.label(label("模型")); ui.add(egui::TextEdit::singleline(&mut self.draft.model).desired_width(430.0)); ui.end_row();
+                ui.label(label("接口")); ui.add(egui::TextEdit::singleline(&mut self.draft.endpoint).desired_width(430.0)); ui.end_row();
+                ui.label(label("每批条数")); ui.add(egui::DragValue::new(&mut self.draft.chunk_size).range(1..=24)); ui.end_row();
+            });
+        });
+        ui.add_space(10.0);
+        card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Whisper").size(15.0).strong());
+            egui::Grid::new("whisper-grid").num_columns(2).spacing([18.0, 10.0]).show(ui, |ui| {
+                ui.label(label("模型")); self.model_combo(ui); ui.end_row();
+                ui.label(label("设备")); egui::ComboBox::from_id_salt("device").selected_text(if self.draft.device == "cuda" { "CUDA" } else { "CPU" }).show_ui(ui, |ui| { ui.selectable_value(&mut self.draft.device, "cuda".into(), "CUDA"); ui.selectable_value(&mut self.draft.device, "cpu".into(), "CPU"); }); ui.end_row();
+                ui.label(label("引擎目录")); ui.add(egui::TextEdit::singleline(&mut self.draft.engine_dir).desired_width(430.0)); ui.end_row();
+                ui.label(label("模型目录")); ui.add(egui::TextEdit::singleline(&mut self.draft.models_dir).desired_width(430.0)); ui.end_row();
+            });
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                if ui.add(secondary("恢复默认目录")).clicked() { self.draft.engine_dir = config::default_engine_dir().to_string_lossy().into(); self.draft.models_dir = config::default_models_dir().to_string_lossy().into(); }
+                if ui.add(primary("保存")).clicked() { self.save_config(); self.saved_note = if self.error.is_none() { "已保存".into() } else { String::new() }; }
+                ui.checkbox(&mut self.draft.auto_check_updates, RichText::new("自动检查更新").size(12.0).color(SUB));
+                if !self.saved_note.is_empty() { ui.label(RichText::new(&self.saved_note).size(12.0).color(GREEN)); }
+            });
+        });
+    }
+    fn modals(&mut self, ctx: &egui::Context) {
+        if self.show_update {
+            if let Some(offer) = self.offer.clone() {
+                let mut open = true;
+                let mut close = false;
+                egui::Window::new("软件更新").open(&mut open).resizable(false).collapsible(false).default_width(480.0).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+                    ui.label(RichText::new(format!("v{}  →  v{}", VERSION, offer.version)).size(16.0).strong());
+                    ui.label(RichText::new(format!("{}", updater::human_size(offer.size))).size(12.0).color(SUB));
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| { ui.label(RichText::new(&offer.notes).size(13.0).color(SUB)); });
+                    if self.update_busy { ui.add_space(6.0); ui.add(egui::ProgressBar::new(self.update_progress).fill(ACCENT)); ui.label(RichText::new(&self.update_status).size(11.0).color(SUB)); }
+                    else if !self.update_status.is_empty() { ui.label(RichText::new(&self.update_status).size(11.0).color(RED)); }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if !self.update_busy && ui.add(primary("下载并更新")).clicked() { self.start_update(); }
+                        if self.update_busy && ui.add(secondary("取消")).clicked() { if let Some(c) = &self.update_cancel { c.store(true, Ordering::Relaxed); } }
+                        if ui.add(secondary("关闭")).clicked() { close = true; }
+                    });
+                });
+                if !open || close { self.show_update = false; }
+            } else { self.show_update = false; }
+        }
+        if self.show_deps {
+            let mut open = true;
+            let alias = self.model_alias();
+            egui::Window::new("安装识别组件").open(&mut open).resizable(false).collapsible(false).default_width(520.0).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+                ui.label(RichText::new(format!("模型 {alias}")).size(15.0).strong());
+                ui.label(RichText::new(format!("引擎  {}", self.draft.engine_dir)).size(11.0).color(SUB));
+                ui.label(RichText::new(format!("模型  {}", self.draft.model_dir().to_string_lossy())).size(11.0).color(SUB));
+                ui.add_space(6.0);
+                if self.deps_busy { ui.add(egui::ProgressBar::new(self.deps_progress).fill(ACCENT)); ui.label(RichText::new(&self.deps_status).size(11.0).color(SUB)); }
+                else if !self.deps_status.is_empty() { ui.label(RichText::new(&self.deps_status).size(12.0).color(if self.deps_status.contains("失败") { RED } else { AMBER })); }
+                if !self.deps_busy && self.deps_manifest.is_some() { ui.add_space(6.0); if ui.add(primary("下载并安装")).clicked() { self.start_deps(); } }
+                if self.deps_loading { ui.horizontal(|ui| { ui.spinner(); ui.label(RichText::new("正在读取组件清单").size(12.0).color(SUB)); }); }
+                if self.deps_busy { if ui.add(secondary("取消")).clicked() { if let Some(c) = &self.deps_cancel { c.store(true, Ordering::Relaxed); } } }
+            });
+            if !open && !self.deps_busy { self.show_deps = false; }
+        }
+    }
+}
+
+fn sidecar(input: &Path) -> Option<PathBuf> {
+    if input.extension().map(|x| x.eq_ignore_ascii_case("srt")).unwrap_or(false) { return None; }
+    let p = input.parent()?.join(format!("{}.ja.srt", input.file_stem()?.to_string_lossy()));
+    if p.is_file() { Some(p) } else { None }
+}
+fn reveal(path: &Path) {
+    let _ = std::process::Command::new("explorer.exe").arg(format!("/select,{}", path.to_string_lossy())).spawn();
+}
+impl eframe::App for Studio {
+    fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = root.ctx().clone();
+        self.handle_bg(&ctx);
+        self.sidebar(root);
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::symmetric(30, 24))).show(root, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                ui.set_max_width(760.0);
+                ui.vertical_centered(|ui| {
+                    ui.allocate_ui_with_layout(Vec2::new(720.0, ui.available_height()), egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                        if self.page == Page::Studio { self.studio_page(ui); } else { self.settings_page(ui); }
+                    });
+                });
+            });
+        });
+        self.modals(&ctx);
+        if self.running || self.deps_busy || self.update_busy || self.update_checking || self.deps_loading { self.schedule_repaint(&ctx); }
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--selftest") {
+        let cfg = Config::load();
+        let out = args.get(pos + 1).cloned().unwrap_or_else(|| "jpai-rust-selftest.json".into());
+        let v = serde_json::json!({"version":VERSION,"engine_dir":cfg.engine_dir,"models_dir":cfg.models_dir,"engine_ready":cfg.engine_ready(),"model":cfg.whisper_model,"model_ready":cfg.model_ready(),"exe":std::env::current_exe().unwrap_or_default(),"config":config::config_path(),"key_set":!config::load_key().is_empty(),"models":updater::catalog().len()});
+        let _ = std::fs::write(out, serde_json::to_string_pretty(&v).unwrap_or_default()); return Ok(());
+    }
+    let options = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_inner_size([980.0, 760.0]).with_min_inner_size([860.0, 620.0]).with_title("JpAi 字幕工坊"), ..Default::default() };
+    eframe::run_native("JpAi Studio", options, Box::new(|cc| Ok(Box::new(Studio::new(cc)))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn srt_roundtrip_and_outputs() {
+        let src = "1\r\n00:00:01,000 --> 00:00:02,000\r\nこんにちは\r\n\r\n2\r\n00:00:03,000 --> 00:00:04,000\r\nありがとう\r\n";
+        let cues = core::parse_srt(src); assert_eq!(cues.len(), 2);
+        let zh = core::render_zh(&cues, &["你好".into(), "谢谢".into()]); assert!(zh.contains("你好")); assert!(!zh.contains("こんにちは"));
+        let bi = core::render_bilingual(&cues, &["你好".into(), "谢谢".into()]); assert!(bi.contains("你好\nこんにちは")); assert!(bi.contains("谢谢\nありがとう"));
+    }
+    #[test]
+    fn catalog_has_all_collection_models_and_aliases() {
+        let c = updater::catalog(); assert_eq!(c.len(), 15); assert_eq!(c.iter().filter(|m| m.supports_japanese).count(), 7);
+        let l = c.iter().find(|m| m.short == "whisper-large-v3").unwrap(); assert_eq!(l.alias(), "large-v3"); assert_eq!(l.folder(), "faster-whisper-large-v3");
+        let d = c.iter().find(|m| m.short == "distil-whisper-large-v3").unwrap(); assert_eq!(d.alias(), "distil-large-v3"); assert_eq!(d.folder(), "faster-distil-whisper-large-v3"); assert!(!d.supports_japanese);
+    }
+    #[test]
+    fn version_and_hashes() {
+        assert_eq!(config::VERSION, "2.0.0"); assert_eq!(core::sha256(b"abc").len(), 64); assert!(updater::human_size(1073741824).contains("GB"));
+    }
+}

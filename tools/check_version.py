@@ -11,10 +11,10 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def read_version() -> str:
-    text = (ROOT / "src" / "jpai_release.py").read_text(encoding="utf-8")
-    m = re.search(r'^APP_VERSION\s*=\s*"([^"]+)"', text, re.M)
+    text = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
+    m = re.search(r'(?ms)^\[package\].*?^version\s*=\s*"([^"]+)"', text)
     if not m:
-        raise SystemExit("Cannot read APP_VERSION from src/jpai_release.py")
+        raise SystemExit("Cannot read package version from Cargo.toml")
     return m.group(1)
 
 

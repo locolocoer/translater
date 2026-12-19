@@ -1,0 +1,497 @@
+{
+  "schema": 2,
+  "collection": "https://huggingface.co/collections/Systran/faster-whisper",
+  "title": "faster-whisper",
+  "models": [
+    {
+      "id": "Systran/faster-whisper-large-v3",
+      "short": "whisper-large-v3",
+      "language_mode": "multilingual",
+      "supports_japanese": true,
+      "license": "mit",
+      "revision": "edaa852ec7e145841d8ffdb056a99866b5f0a478",
+      "total_size": 3090835702,
+      "files": [
+        {
+          "path": "config.json",
+          "size": 2394,
+          "git_sha1": "75336feae814999bae6ccccdecf177639ffc6f9d"
+        },
+        {
+          "path": "model.bin",
+          "size": 3087284237,
+          "sha256": "69f74147e3334731bc3a76048724833325d2ec74642fb52620eda87352e3d4f1"
+        },
+        {
+          "path": "preprocessor_config.json",
+          "size": 340,
+          "git_sha1": "931c77a740890c46365c7ae0c9d350ba3cca908f"
+        },
+        {
+          "path": "tokenizer.json",
+          "size": 2480617,
+          "git_sha1": "3a5e2ba63acdcac9a19ba56cf9bd27f185bfff61"
+        },
+        {
+          "path": "vocabulary.json",
+          "size": 1068114,
+          "git_sha1": "0adcd01e7c237205d593b707e66dd5d7bc785d2d"
+        }
+      ]
+    },
+    {
+      "id": "Systran/faster-whisper-base",
+      "short": "whisper-base",
+      "language_mode": "multilingual",
+      "supports_japanese": true,
+      "license": "mit",
+      "revision": "ebe41f70d5b6dfa9166e2c581c45c9c0cfc57b66",
+      "total_size": 147882941,
+      "files": [
+        {
+          "path": "config.json",
+          "size": 2309,
+          "git_sha1": "867cf1a0fece1394e01d55e287ba2f09a577c046"
+        },
+        {
+          "path": "model.bin",
+          "size": 145217532,
+          "sha256": "d01c3014881c9c6f3133c182f3d2887eb6ca1c789a7538c5c007196857a0a6a9"
+        },
+        {
+          "path": "tokenizer.json",
+          "size": 2203239,
+          "git_sha1": "7818adb6de9fa3064d3ff81226fdd675be1f6344"
+        },
+        {
+          "path": "vocabulary.txt",
+          "size": 459861,
+          "git_sha1": "c9074644d9d1205686f16d411564729461324b75"
+        }
+      ]
+    },
+    {
+      "id": "Systran/faster-whisper-small",
+      "short": "whisper-small",
+      "language_mode": "multilingual",
+      "supports_japanese": true,
+      "license": "mit",
+      "revision": "536b0662742c02347bc0e980a01041f333bce120",
+      "total_size": 486212372,
+      "files": [
+        {
+          "path": "config.json",
+          "size": 2370,
+          "git_sha1": "e5047537059bd8f182d9ca64c470201585015187"
+        },
+        {
+          "path": "model.bin",
+          "size": 483546902,
+          "sha256": "3e305921506d8872816023e4c273e75d2419fb89b24da97b4fe7bce14170d671"
+        },
+        {
+          "path": "tokenizer.json",
+          "size": 2203239,
+          "git_sha1": "7818adb6de9fa3064d3ff81226fdd675be1f6344"
+        },
+        {
+          "path": "vocabulary.txt",
+          "size": 459861,
+          "git_sha1": "c9074644d9d1205686f16d411564729461324b75"
+        }
+      ]
+    },
+    {
+      "id": "Systran/faster-whisper-medium.en",
+      "short": "whisper-medium.en",
+      "language_mode": "english_only",
+      "supports_japanese": false,
+      "license": "mit",
+      "revision": "a29b04bd15381511a9af671baec01072039215e3",
+      "total_size": 1530457748,
+      "files": [
+        {
+          "path": "config.json",
+          "size": 2643,
+          "git_sha1": "094bf1535b71e750d2c721808455dbb34237db98"
+        },
+        {
+          "path": "model.bin",
+          "size": 1527904330,
+          "sha256": "11b220779aea4c6f3ce9d2549c8a95ea869ed84066864b999531ef53e594fe5b"
+        },
+        {
+          "path": "tokenizer.json",
+          "size": 2128466,
+          "git_sha1": "15d7bdf9ba25718ca2504eec6a8f02bc55af0a6a"
+        },
+        {
+          "path": "vocabulary.txt",
+          "size": 422309,
+          "git_sha1": "ee695b8d3e3c10d488304e04468efec4ca27554a"
+        }
+      ]
+    },
+    {
+      "id": "Systran/faster-whisper-base.en",
+      "short": "whisper-base.en",
+      "language_mode": "english_only",
+      "supports_japanese": false,
+      "license": "mit",
+      "revision": "3d3d5dee26484f91867d81cb899cfcf72b96be6c",
+      "total_size": 147769510,
+      "files": [
+        {
+          "path": "config.json",
+          "size": 2227,
+          "git_sha1": "594369787efe617005d199b03739ee0ead7e3ab7"
+        },
+        {
+          "path": "model.bin",
+          "size": 145216508,
+          "sha256": "2a166925539a16005f14ff328359f9b9adb9dc4fb631bb3b227526862e93e2ef"
+        },
+        {
+          "path": "tokenizer.json",
+          "size": 2128466,
+          "git_sha1": "15d7bdf9ba25718ca2504eec6a8f02bc55af0a6a"
+        },
+        {
+          "path": "vocabulary.txt",
+          "size": 422309,
+          "git_sha1": "ee695b8d3e3c10d488304e04468efec4ca27554a"
+        }
+      ]
+    },
+    {
+      "id": "Systran/faster-whisper-medium",
+      "short": "whisper-medium",
+      "language_mode": "multilingual",
+      "supports_japanese": true,
+      "license": "mit",
+      "revision": "08e178d48790749d25932bbc082711ddcfdfbc4f",
+      "total_size": 1530571735,
+      "files": [
+        {
+          "path": "config.json",
+          "size": 2257,
+          "git_sha1": "242aa06a480a7b5509375c645097e87af5136774"
+        },
+        {
+          "path": "model.bin",
+          "size": 1527906378,
+          "sha256": "9b45e1009dcc4ab601eff815b61d80e60ce3fd8c74c1a14f4a282258286b51ae"
+        },
+        {
+          "path": "tokenizer.json",
+          "size": 2203239,
+          "git_sha1": "7818adb6de9fa3064d3ff81226fdd675be1f6344"
+        },
+        {
+          "path": "vocabulary.txt",
+          "size": 459861,
+          "git_sha1": "c9074644d9d1205686f16d411564729461324b75"
+        }
+      ]
+    },
+    {
+      "id": "Systran/faster-distil-whisper-large-v3",
+      "short": "distil-whisper-large-v3",
+      "language_mode": "english_only",
+      "supports_japanese": false,
+      "license": "mit",
+      "revision": "c3058b475261292e64a0412df1d2681c06260fab",
+      "total_size": 1516479628,
+      "files": [
+        {
+          "path": "config.json",
+          "size": 2690,
+          "git_sha1": "499468d516090aee836412556ca759be4e9e73f7"
+        },
+        {
+          "path": "model.bin",
+          "size": 1512927867,
+          "sha256": "b79368e19b6623813609431a6e5ee309a71506701ebc49fd7820e692dec7c5f5"
+        },
+        {
+          "path": "preprocessor_config.json",
+          "size": 340,
+          "git_sha1": "931c77a740890c46365c7ae0c9d350ba3cca908f"
+        },
+        {
+          "path": "tokenizer.json",
+          "size": 2480617,
+          "git_sha1": "3a5e2ba63acdcac9a19ba56cf9bd27f185bfff61"
+        },
+        {
+          "path": "vocabulary.json",
+          "size": 1068114,
+          "git_sha1": "0adcd01e7c237205d593b707e66dd5d7bc785d2d"
+        }
+      ]
+    },
+    {
+      "id": "Systran/faster-distil-whisper-large-v2",
+      "short": "distil-whisper-large-v2",
+      "language_mode": "english_only",
+      "supports_japanese": false,
+      "license": "mit",
+      "revision": "fe9b404fc56de3f7c38606ef9ba6fd83526d05e4",
+      "total_size": 1516108953,
+      "files": [
+        {
+          "path": "config.json",
+          "size": 2657,
+          "git_sha1": "15482a5825f2b5fccc40565e48cabf44b8461d77"
+        },
+        {
+          "path": "model.bin",
+          "size": 1512556667,
+          "sha256": "b415593cd109c0418d42ecb106c40ae45c8229cb4090e67db12243901e071ab3"
+        },
+        {
+          "path": "preprocessor_config.json",
+          "size": 339,
+          "git_sha1": "91876762a536a746d268353c5cba57286e76b058"
+        },
+        {
+          "path": "tokenizer.json",
+          "size": 2481187,
+          "git_sha1": "c50071e01c6443231624088cb6ecaa0023366b8b"
+        },
+        {
+          "path": "vocabulary.json",
+          "size": 1068103,
+          "git_sha1": "4f1403081291fea94e565ed322786d6e7d89246d"
+        }
+      ]
+    },
+    {
+      "id": "Systran/faster-whisper-tiny",
+      "short": "whisper-tiny",
+      "language_mode": "multilingual",
+      "supports_japanese": true,
+      "license": "mit",
+      "revision": "d90ca5fe260221311c53c58e660288d3deb8d356",
+      "total_size": 78203619,
+      "files": [
+        {
+          "path": "config.json",
+          "size": 2249,
+          "git_sha1": "3baa18e2b321a2f489614607852a729fcd516480"
+        },
+        {
+          "path": "model.bin",
+          "size": 75538270,
+          "sha256": "dcb76c6586fc06cbdac6dd21f14cfd129cc4cdd9dce19bf4ffa62e59cbe6e6d1"
+        },
+        {
+          "path": "tokenizer.json",
+          "size": 2203239,
+          "git_sha1": "7818adb6de9fa3064d3ff81226fdd675be1f6344"
+        },
+        {
+          "path": "vocabulary.txt",
+          "size": 459861,
+          "git_sha1": "c9074644d9d1205686f16d411564729461324b75"
+        }
+      ]
+    },
+    {
+      "id": "Systran/faster-whisper-large-v2",
+      "short": "whisper-large-v2",
+      "language_mode": "multilingual",
+      "supports_japanese": true,
+      "license": "mit",
+      "revision": "f0fe81560cb8b68660e564f55dd99207059c092e",
+      "total_size": 3089578858,
+      "files": [
+        {
+          "path": "config.json",
+          "size": 2796,
+          "git_sha1": "346bb8684801a61c15ce82bcb80c29a63c2d1f94"
+        },
+        {
+          "path": "model.bin",
+          "size": 3086912962,
+          "sha256": "bf2a9746382e1aa7ffff6b3a0d137ed9edbd9670c3b87e5d35f5e85e70d0333a"
+        },
+        {
+          "path": "tokenizer.json",
+          "size": 2203239,
+          "git_sha1": "7818adb6de9fa3064d3ff81226fdd675be1f6344"
+        },
+        {
+          "path": "vocabulary.txt",
+          "size": 459861,
+          "git_sha1": "c9074644d9d1205686f16d411564729461324b75"
+        }
+      ]
+    },
+    {
+      "id": "Systran/faster-whisper-small.en",
+      "short": "whisper-small.en",
+      "language_mode": "english_only",
+      "supports_japanese": false,
+      "license": "mit",
+      "revision": "d1d751a5f8271d482d14ca55d9e2deeebbae577f",
+      "total_size": 486098798,
+      "files": [
+        {
+          "path": "config.json",
+          "size": 2657,
+          "git_sha1": "ced3fd5bbb3e9f7664658065d2d36164712cf1d5"
+        },
+        {
+          "path": "model.bin",
+          "size": 483545366,
+          "sha256": "62b2a45b05ee59acb4a5341b33ee35e041395d378d418a18acfe4c9e768ee37a"
+        },
+        {
+          "path": "tokenizer.json",
+          "size": 2128466,
+          "git_sha1": "15d7bdf9ba25718ca2504eec6a8f02bc55af0a6a"
+        },
+        {
+          "path": "vocabulary.txt",
+          "size": 422309,
+          "git_sha1": "ee695b8d3e3c10d488304e04468efec4ca27554a"
+        }
+      ]
+    },
+    {
+      "id": "Systran/faster-distil-whisper-medium.en",
+      "short": "distil-whisper-medium.en",
+      "language_mode": "english_only",
+      "supports_japanese": false,
+      "license": "mit",
+      "revision": "80ddfce281f77766d8943d63109199fc8145dfa5",
+      "total_size": 792060626,
+      "files": [
+        {
+          "path": "config.json",
+          "size": 2574,
+          "git_sha1": "eeee5cb2e7b0555c922dfc153e25115d504f65e4"
+        },
+        {
+          "path": "model.bin",
+          "size": 788826555,
+          "sha256": "d4cb75d823dcd2647191064da76f026774c06c036908f38456165368d0e2d66a"
+        },
+        {
+          "path": "preprocessor_config.json",
+          "size": 339,
+          "git_sha1": "91876762a536a746d268353c5cba57286e76b058"
+        },
+        {
+          "path": "tokenizer.json",
+          "size": 2405678,
+          "git_sha1": "9f90cf64172a7f8b1e68aa18a6c04925cf5e28b0"
+        },
+        {
+          "path": "vocabulary.json",
+          "size": 825480,
+          "git_sha1": "b9bc6c16dcfbfc54ab235b55e079d4311f97edf5"
+        }
+      ]
+    },
+    {
+      "id": "Systran/faster-whisper-tiny.en",
+      "short": "whisper-tiny.en",
+      "language_mode": "english_only",
+      "supports_japanese": false,
+      "license": "mit",
+      "revision": "0d3d19a32d3338f10357c0889762bd8d64bbdeba",
+      "total_size": 78090594,
+      "files": [
+        {
+          "path": "config.json",
+          "size": 2317,
+          "git_sha1": "4065bb3bed375b176d5465be117d2d202e210434"
+        },
+        {
+          "path": "model.bin",
+          "size": 75537502,
+          "sha256": "1a5afae06a4db91c975c9a9d78be5cc110ee4ea022ad57d55492e4550e936b2a"
+        },
+        {
+          "path": "tokenizer.json",
+          "size": 2128466,
+          "git_sha1": "15d7bdf9ba25718ca2504eec6a8f02bc55af0a6a"
+        },
+        {
+          "path": "vocabulary.txt",
+          "size": 422309,
+          "git_sha1": "ee695b8d3e3c10d488304e04468efec4ca27554a"
+        }
+      ]
+    },
+    {
+      "id": "Systran/faster-whisper-large-v1",
+      "short": "whisper-large-v1",
+      "language_mode": "multilingual",
+      "supports_japanese": true,
+      "license": "mit",
+      "revision": "b07c8d4be0be90092aa01a29c975077acb8d15c9",
+      "total_size": 3089578414,
+      "files": [
+        {
+          "path": "config.json",
+          "size": 2352,
+          "git_sha1": "d657955d91d1f2bb02b73da6715a54b409a63022"
+        },
+        {
+          "path": "model.bin",
+          "size": 3086912962,
+          "sha256": "a3cce8081a5414206ab09a80aa410ebf9965feef52adafeead13f4a83398b1d1"
+        },
+        {
+          "path": "tokenizer.json",
+          "size": 2203239,
+          "git_sha1": "7818adb6de9fa3064d3ff81226fdd675be1f6344"
+        },
+        {
+          "path": "vocabulary.txt",
+          "size": 459861,
+          "git_sha1": "c9074644d9d1205686f16d411564729461324b75"
+        }
+      ]
+    },
+    {
+      "id": "Systran/faster-distil-whisper-small.en",
+      "short": "distil-whisper-small.en",
+      "language_mode": "english_only",
+      "supports_japanese": false,
+      "license": "mit",
+      "revision": "ef77d90526ccd62cde3808ee70626a01e5cf83e4",
+      "total_size": 335542354,
+      "files": [
+        {
+          "path": "config.json",
+          "size": 2812,
+          "git_sha1": "cab338fd7cd3a2f484ee8ece80d3c63964d47c4a"
+        },
+        {
+          "path": "model.bin",
+          "size": 332308257,
+          "sha256": "1187de3982cdcf962a2fb8f797e429fb4651b875b18fe9ce50b58b52fc9072b7"
+        },
+        {
+          "path": "preprocessor_config.json",
+          "size": 339,
+          "git_sha1": "91876762a536a746d268353c5cba57286e76b058"
+        },
+        {
+          "path": "tokenizer.json",
+          "size": 2405466,
+          "git_sha1": "d7cd7ef030d38ff11df010adc96a29e3a0222151"
+        },
+        {
+          "path": "vocabulary.json",
+          "size": 825480,
+          "git_sha1": "b9bc6c16dcfbfc54ab235b55e079d4311f97edf5"
+        }
+      ]
+    }
+  ]
+}

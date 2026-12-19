@@ -1,0 +1,26 @@
+[package]
+name = "jpai-studio"
+version = "2.0.0"
+edition = "2021"
+description = "JpAi Studio — native Rust Japanese/English video subtitle desktop app"
+license = "MIT"
+
+[[bin]]
+name = "JpAiStudio"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true
+codegen-units = 1
+
+[dependencies]
+eframe = { version = "=0.38.1", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "=0.12.28", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+sha2 = "=0.10.9"
+semver = "=1.0.28"
+winreg = "=0.56.0"
+windows-sys = { version = "=0.52.0", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Memory", "Win32_UI_WindowsAndMessaging", "Win32_System_Console", "Win32_System_LibraryLoader"] }

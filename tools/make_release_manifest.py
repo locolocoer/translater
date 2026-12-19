@@ -40,6 +40,7 @@ def main() -> int:
     ap.add_argument("--changelog", type=Path, default=ROOT / "CHANGELOG.md")
     ap.add_argument("--notes", default="")
     ap.add_argument("--notes-output", type=Path, default=None)
+    ap.add_argument("--installer", type=Path, default=None)
     ap.add_argument("--tag", default="")
     args = ap.parse_args()
     version = args.version.lstrip("v")
@@ -70,6 +71,9 @@ def main() -> int:
             ],
         },
     }
+    if args.installer is not None:
+        manifest["installer"] = {"name": args.installer.name, "size": args.installer.stat().st_size, "sha256": sha256(args.installer),
+                                 "urls": [f"{oss_base}/releases/v{version}/{args.installer.name}", f"https://github.com/{args.repo}/releases/download/{tag}/{args.installer.name}"]}
     out = args.output_dir / "latest.json"
     out.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"EXE: {release_exe} ({manifest['asset']['size']} bytes, sha256 {manifest['asset']['sha256']})")

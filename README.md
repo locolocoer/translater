@@ -1,3 +1,17 @@
+# JpAi Studio · Rust 原生版
+
+> **v2.0.0**：桌面界面、识别调度、翻译、缓存、自动更新与依赖下载均为 Rust（`eframe/egui` + 标准库），发布物是 `JpAiStudio.exe` 与 NSIS 安装向导 `JpAi-Studio-Setup-vX.Y.Z.exe`。下方的 Python/PyInstaller 段落是 v1.x 历史说明。
+
+```powershell
+cargo test --locked
+cargo build --release --locked
+makensis /DVERSION=2.0.0 /DSOURCE_EXE=target\release\JpAiStudio.exe /DSOURCE_ICO=dist\SubtitleTranslate - JpAi.ico /DOUT_FILE=build\JpAi-Studio-Setup-v2.0.0.exe installer\JpAiStudio.nsi
+```
+
+安装向导可选择程序安装目录和依赖目录；默认依赖位于安装目录 `dependencies` 下，写入 `paths.ini`，设置页可继续修改。15 个模型目录与 OSS 下载支持见 CHANGELOG。
+
+---
+
 # JpAi 字幕工坊
 
 把日语视频变成可离线观看的简体中文 / 中日双语字幕：**本机 Whisper 日语识别 → DeepSeek 翻译 → UTF-8 SRT 导出**，同时支持 PotPlayer 实时字幕扩展。
