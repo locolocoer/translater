@@ -298,6 +298,16 @@ fn timestamp_seconds(v: &str) -> Option<f64> {
         let s: f64 = third.parse().ok()?; Some(first * 3600.0 + second * 60.0 + s)
     } else { Some(first * 60.0 + second) }
 }
+fn cue_duration(c: &Cue) -> Option<f64> {
+    let (a, b) = c.timing.split_once("-->")?;
+    let start = timestamp_seconds(a.trim().replace(',', ".").as_str())?;
+    let end = timestamp_seconds(b.trim().split_whitespace().next()?.replace(',', ".").as_str())?;
+    Some((end - start).max(0.0))
+}
+fn coarse_subtitles(cues: &[Cue]) -> bool {
+    let d: Vec<f64> = cues.iter().filter_map(cue_duration).collect();
+    !d.is_empty() && d.iter().sum::<f64>() / d.len() as f64 > 8.0
+}
 fn segment_end(line: &str) -> Option<f64> {
     let arrow = line.find("-->")?;
     let tail = &line[arrow + 3..];
@@ -329,6 +339,9 @@ fn run_whisper(cfg: &Config, media: &Path, outdir: &Path, total: f64, base: f32,
     if let Ok(olds) = fs::read_dir(outdir) { for old in olds.flatten() { if old.path().extension().map(|x| x.eq_ignore_ascii_case("srt")).unwrap_or(false) { let _ = fs::remove_file(old.path()); } } }
     let mut args: Vec<String> = vec!["--model".into(), cfg.whisper_model.clone(), "--model_dir".into(), cfg.models_dir.clone(), "--language".into(), cfg.language.clone(), "--device".into(), cfg.device.clone(), "--output_format".into(), "srt".into(), "--output_dir".into(), outdir.to_string_lossy().into(), "--verbose".into(), "True".into(), "--vad_filter".into(), "True".into()];
     if cfg.recognition_mode == "fast" { args.extend(["--batched".into(), "--batch_size".into(), "4".into()]); }
+    // Batched inference otherwise emits one cue per VAD chunk (often 15–30 s).
+    // Split at sentence boundaries and punctuation into readable subtitle cues.
+    args.extend(["--sentence".into(), "--max_line_width".into(), "24".into(), "--max_line_count".into(), "1".into(), "--max_comma".into(), "24".into()]);
     args.push(media.to_string_lossy().into());
     stage(tx, if cfg.recognition_mode == "fast" { "高速模式：正在读取并解码媒体，随后批量识别…" } else { "加载模型并识别语音…" }, base);
     let logpath = outdir.join("whisper.log");
@@ -414,8 +427,12 @@ pub fn run_job(input: PathBuf, cfg: Config, key: String, reuse: bool, cancel: Ar
         stage(&tx, "读取字幕", 0.20);
     } else if reuse && sidecar_for(&input).is_some() {
         let p = sidecar_for(&input).unwrap();
-        if !parse_srt(&String::from_utf8_lossy(&fs::read(&p).map_err(|e| e.to_string())?)).is_empty() { srt_path = p; reused = true; stage(&tx, "复用日语字幕", 0.22); }
-        else { srt_path = transcribe(&cfg, &input, &work, &cancel, &child_pid, &tx)?; }
+        let old = parse_srt(&String::from_utf8_lossy(&fs::read(&p).map_err(|e| e.to_string())?));
+        if !old.is_empty() && !coarse_subtitles(&old) { srt_path = p; reused = true; stage(&tx, "复用日语字幕", 0.22); log(&tx, "已有日语字幕分句足够短，直接复用。"); }
+        else {
+            if coarse_subtitles(&old) { log(&tx, "检测到旧字幕平均时长超过 8 秒，未重新分句；本次将重新识别。"); }
+            srt_path = transcribe(&cfg, &input, &work, &cancel, &child_pid, &tx)?;
+        }
     } else {
         srt_path = transcribe(&cfg, &input, &work, &cancel, &child_pid, &tx)?;
     }
@@ -495,5 +512,13 @@ mod tests {
         assert_eq!(segment_end("not a segment"), None);
         assert_eq!(progress_percent(" 47%|####      | 47/100 [00:10<00:11]"), Some(0.47));
         assert_eq!(progress_percent("no percent"), None);
+    }
+    #[test]
+    fn detects_coarse_subtitles_for_new_sentence_split() {
+        let long = Cue { number: "1".into(), timing: "00:00:01,000 --> 00:00:21,000".into(), lines: vec!["a".into()] };
+        let short = Cue { number: "2".into(), timing: "00:00:21,000 --> 00:00:24,000".into(), lines: vec!["b".into()] };
+        assert_eq!(cue_duration(&long), Some(20.0));
+        assert!(coarse_subtitles(&[long.clone()]));
+        assert!(!coarse_subtitles(&[long.clone(), short.clone(), short.clone(), short]));
     }
 }
