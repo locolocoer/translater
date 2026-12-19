@@ -264,33 +264,64 @@ pub(crate) fn extract_audio(cfg: &Config, input: &Path, work: &Path, cancel: &At
     Ok(wav)
 }
 
-fn transcribe(cfg: &Config, input: &Path, work: &Path, cancel: &AtomicBool, child_pid: &Mutex<Option<u32>>, tx: &Sender<JobUpdate>) -> Result<PathBuf, String> {
-    if !cfg.engine_ready() { return Err("Whisper 引擎未安装".into()); }
-    if !cfg.model_ready() { return Err(format!("模型 {} 未安装", cfg.whisper_model)); }
-    stage(tx, "提取音轨", 0.05);
-    let wav = extract_audio(cfg, input, work, cancel, child_pid, tx)?;
-    let outdir = work.join("out"); fs::create_dir_all(&outdir).map_err(|e| e.to_string())?;
-    stage(tx, "识别语音", 0.17);
-    let mut cmd = Command::new(cfg.engine_exe());
-    cmd.current_dir(&cfg.engine_dir).args(["--model", &cfg.whisper_model, "--model_dir", &cfg.models_dir, "--language", &cfg.language, "--device", &cfg.device, "--output_format", "srt", "--output_dir"])
-        .arg(&outdir).args(["--verbose", "True", "--vad_filter", "True"]).arg(&wav)
-        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(0x08000000);
-    let mut child = cmd.spawn().map_err(|e| format!("无法启动 Whisper：{e}"))?;
+fn timestamp_seconds(v: &str) -> Option<f64> {
+    let mut p = v.trim().split(':');
+    let first: f64 = p.next()?.parse().ok()?;
+    let second: f64 = p.next()?.parse().ok()?;
+    if let Some(third) = p.next() {
+        let s: f64 = third.parse().ok()?; Some(first * 3600.0 + second * 60.0 + s)
+    } else { Some(first * 60.0 + second) }
+}
+fn segment_end(line: &str) -> Option<f64> {
+    let arrow = line.find("-->")?;
+    let tail = &line[arrow + 3..];
+    let end = tail.find(']').map(|i| &tail[..i]).unwrap_or_else(|| tail.split_whitespace().next().unwrap_or(tail));
+    timestamp_seconds(end)
+}
+/// Run Whisper on a media file or WAV. Faster-Whisper-XXL uses PyAV and can
+/// decode the original video directly, avoiding a separate full WAV pass.
+fn run_whisper(cfg: &Config, media: &Path, outdir: &Path, total: f64, base: f32, span: f32, cancel: &AtomicBool, child_pid: &Mutex<Option<u32>>, tx: &Sender<JobUpdate>) -> Result<PathBuf, String> {
+    fs::create_dir_all(outdir).map_err(|e| e.to_string())?;
+    if let Ok(olds) = fs::read_dir(outdir) { for old in olds.flatten() { if old.path().extension().map(|x| x.eq_ignore_ascii_case("srt")).unwrap_or(false) { let _ = fs::remove_file(old.path()); } } }
+    let mut args: Vec<String> = vec!["--model".into(), cfg.whisper_model.clone(), "--model_dir".into(), cfg.models_dir.clone(), "--language".into(), cfg.language.clone(), "--device".into(), cfg.device.clone(), "--output_format".into(), "srt".into(), "--output_dir".into(), outdir.to_string_lossy().into(), "--verbose".into(), "True".into(), "--vad_filter".into(), "True".into()];
+    if cfg.recognition_mode == "fast" { args.extend(["--batched".into(), "True".into(), "--batch_size".into(), "4".into()]); }
+    args.push(media.to_string_lossy().into());
+    stage(tx, if cfg.recognition_mode == "fast" { "加载模型并高速识别…" } else { "加载模型并识别语音…" }, base);
+    let mut child = Command::new(cfg.engine_exe()).current_dir(&cfg.engine_dir).args(&args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(0x08000000).spawn().map_err(|e| format!("无法启动 Whisper：{e}"))?;
     *child_pid.lock().unwrap() = Some(child.id());
     if let Some(stdout) = child.stdout.take() {
         let reader = BufReader::new(stdout);
         for line in reader.split(b'\n').flatten() {
             if cancel.load(Ordering::Relaxed) { break; }
             let s = String::from_utf8_lossy(&line);
-            if s.contains("Processing segment") || s.contains("Operation finished") { log(tx, s.trim().chars().take(120).collect::<String>()); }
+            if let Some(done) = segment_end(&s) {
+                if total > 0.0 {
+                    let ratio = (done / total).clamp(0.0, 1.0);
+                    stage(tx, format!("识别语音 {}%  ·  {} / {}", (ratio * 100.0) as u32, clock(done), clock(total)), base + span * ratio as f32);
+                }
+            } else if s.contains("Operation finished") { log(tx, s.trim().chars().take(120).collect::<String>()); }
         }
     }
     let status = child.wait().map_err(|e| e.to_string())?;
     *child_pid.lock().unwrap() = None;
     if cancel.load(Ordering::Relaxed) { return Err("已取消".into()); }
-    let mut found: Vec<PathBuf> = fs::read_dir(&outdir).map_err(|e| e.to_string())?.flatten().map(|e| e.path()).filter(|p| p.extension().map(|x| x.eq_ignore_ascii_case("srt")).unwrap_or(false)).collect();
+    let mut found: Vec<PathBuf> = fs::read_dir(outdir).map_err(|e| e.to_string())?.flatten().map(|e| e.path()).filter(|p| p.extension().map(|x| x.eq_ignore_ascii_case("srt")).unwrap_or(false)).collect();
     found.retain(|p| fs::metadata(p).map(|m| m.len()).unwrap_or(0) > 0);
     found.into_iter().next().ok_or_else(|| format!("Whisper 未生成字幕（退出码 {}）", status.code().unwrap_or(-1)))
+}
+fn transcribe(cfg: &Config, input: &Path, work: &Path, cancel: &AtomicBool, child_pid: &Mutex<Option<u32>>, tx: &Sender<JobUpdate>) -> Result<PathBuf, String> {
+    if !cfg.engine_ready() { return Err("Whisper 引擎未安装".into()); }
+    if !cfg.model_ready() { return Err(format!("模型 {} 未安装", cfg.whisper_model)); }
+    let total = probe_duration(&cfg.ffmpeg(), input).unwrap_or(0.0);
+    let dir_direct = work.join("out_direct");
+    match run_whisper(cfg, input, &dir_direct, total, 0.04, 0.36, cancel, child_pid, tx) {
+        Ok(p) => return Ok(p),
+        Err(e) if e == "已取消" => return Err(e),
+        Err(e) => { log(tx, format!("直接解码不可用（{e}），回退到音轨提取")); }
+    }
+    stage(tx, "提取音轨", 0.05);
+    let wav = extract_audio(cfg, input, work, cancel, child_pid, tx)?;
+    run_whisper(cfg, &wav, &work.join("out"), total, 0.17, 0.23, cancel, child_pid, tx)
 }
 
 fn sidecar_for(input: &Path) -> Option<PathBuf> {
@@ -396,5 +427,11 @@ mod tests {
     fn parses_ffmpeg_duration_and_clock() {
         assert_eq!(parse_duration("  Duration: 01:59:11.61, start: 0.000000, bitrate: 123 kb/s").map(|x| x.round()), Some(7152.0));
         assert_eq!(clock(0.0), "00:00"); assert_eq!(clock(3599.0), "59:59"); assert_eq!(clock(7151.6), "01:59:11");
+    }
+    #[test]
+    fn parses_whisper_segment_progress() {
+        assert_eq!(segment_end("[00:00:00.000 --> 00:01:30.500]  こんにちは"), Some(90.5));
+        assert_eq!(segment_end("[01:02:03.000 --> 01:05:06.250] text"), Some(3906.25));
+        assert_eq!(segment_end("not a segment"), None);
     }
 }

@@ -383,12 +383,17 @@ impl Studio {
             ui.label(RichText::new("Whisper").size(15.0).strong());
             egui::Grid::new("whisper-grid").num_columns(2).spacing([18.0, 10.0]).show(ui, |ui| {
                 ui.label(label("设备")); egui::ComboBox::from_id_salt("device").selected_text(if self.draft.device == "cuda" { "CUDA" } else { "CPU" }).show_ui(ui, |ui| { ui.selectable_value(&mut self.draft.device, "cuda".into(), "CUDA"); ui.selectable_value(&mut self.draft.device, "cpu".into(), "CPU"); }); ui.end_row();
+                ui.label(label("识别速度")); egui::ComboBox::from_id_salt("recognition-mode").selected_text(if self.draft.recognition_mode == "quality" { "稳定优先" } else { "高速（批处理）" }).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.draft.recognition_mode, "fast".into(), "高速（批处理）");
+                    ui.selectable_value(&mut self.draft.recognition_mode, "quality".into(), "稳定优先");
+                }); ui.end_row();
                 ui.label(label("引擎目录")); ui.add(egui::TextEdit::singleline(&mut self.draft.engine_dir).desired_width(430.0)); ui.end_row();
                 ui.label(label("模型目录")); ui.add(egui::TextEdit::singleline(&mut self.draft.models_dir).desired_width(430.0)); ui.end_row();
             });
             ui.add_space(4.0);
             ui.label(label("模型"));
             self.model_selector(ui);
+            ui.label(RichText::new("高速模式直接读取视频并批量识别，通常比逐段快约 2–4 倍，准确度可能略降；需要最高准确度可切换“稳定优先”。").size(11.0).color(SUB));
             ui.add_space(2.0);
             ui.horizontal(|ui| {
                 if ui.add(secondary("恢复默认目录")).clicked() { self.draft.engine_dir = config::default_engine_dir().to_string_lossy().into(); self.draft.models_dir = config::default_models_dir().to_string_lossy().into(); }
@@ -529,6 +534,6 @@ mod tests {
     }
     #[test]
     fn version_and_hashes() {
-        assert_eq!(config::VERSION, "2.1.1"); assert_eq!(core::sha256(b"abc").len(), 64); assert!(updater::human_size(1073741824).contains("GB"));
+        assert_eq!(config::VERSION, "2.2.0"); assert_eq!(core::sha256(b"abc").len(), 64); assert!(updater::human_size(1073741824).contains("GB"));
     }
 }

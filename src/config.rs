@@ -50,6 +50,7 @@ pub struct Config {
     pub quality_mode: String,
     pub review_model: String,
     pub glossary: String,
+    pub recognition_mode: String,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -64,6 +65,7 @@ impl Default for Config {
             quality_mode: "standard".into(),
             review_model: "deepseek-reasoner".into(),
             glossary: String::new(),
+            recognition_mode: "fast".into(),
         }
     }
 }
@@ -91,6 +93,7 @@ impl Config {
         if c.temperature > 0.1 { c.temperature = 0.05; }
         if c.quality_mode != "precise" { c.quality_mode = "standard".into(); }
         if c.review_model.trim().is_empty() { c.review_model = "deepseek-reasoner".into(); }
+        if c.recognition_mode != "quality" { c.recognition_mode = "fast".into(); }
         c
     }
     pub fn save(&self) -> Result<(), String> {
