@@ -133,8 +133,14 @@ pub fn dependencies_manifest() -> Result<serde_json::Value,String> {
     get_json(&[format!("{OSS_BASE}/deps/dependencies.json"),format!("https://github.com/{REPO}/releases/latest/download/dependencies.json")],30)
 }
 fn urls(v:&serde_json::Value)->Vec<String>{v.as_array().map(|a|a.iter().filter_map(|x|x.as_str().map(str::to_string)).collect()).unwrap_or_default()}
+fn manifest_model<'a>(manifest: &'a serde_json::Value, alias: &str) -> Option<&'a serde_json::Value> {
+    // Match the exact alias only. Suffix matching is ambiguous: "-large-v2"
+    // also matches "faster-distil-whisper-large-v2", which precedes the real
+    // multilingual model in the manifest and is English-only.
+    manifest["models"].as_array()?.iter().find(|m| m["alias"].as_str() == Some(alias))
+}
 pub fn install_dependencies<F: FnMut(String,f32)>(cfg: &Config, alias: &str, manifest: &serde_json::Value, cancel: &AtomicBool, mut progress:F) -> Result<(),String> {
-    let model_meta=manifest["models"].as_array().and_then(|a|a.iter().find(|m|m["alias"].as_str()==Some(alias)||m["id"].as_str().map(|s|s.ends_with(&format!("-{alias}"))).unwrap_or(false))).ok_or("组件清单中没有该模型")?;
+    let model_meta=manifest_model(manifest,alias).ok_or("组件清单中没有该模型")?;
     let e=&manifest["engine"];let need_engine=!cfg.engine_ready();let esize=if need_engine{e["size"].as_u64().unwrap_or(0)}else{0};
     let model_total=model_meta["files"].as_array().unwrap().iter().filter_map(|f|f["size"].as_u64()).sum::<u64>();
     let total=esize+model_total;let mut base_done=0u64;
@@ -187,3 +193,20 @@ pub fn install_dependencies<F: FnMut(String,f32)>(cfg: &Config, alias: &str, man
 
 pub fn app_url(rel:&str)->String{format!("{OSS_BASE}/{rel}")}
 pub fn _touch_version()->&'static str{VERSION}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn model_alias_match_is_exact_and_not_a_suffix_collision() {
+        // Same ordering as the published manifest: distil precedes multilingual.
+        let manifest = json!({"models":[
+            {"alias":"distil-large-v2","id":"Systran/faster-distil-whisper-large-v2","folder":"faster-distil-whisper-large-v2","language_mode":"english_only","supports_japanese":false},
+            {"alias":"large-v2","id":"Systran/faster-whisper-large-v2","folder":"faster-whisper-large-v2","language_mode":"multilingual","supports_japanese":true}
+        ]});
+        assert_eq!(manifest_model(&manifest, "large-v2").unwrap()["folder"], "faster-whisper-large-v2");
+        assert_eq!(manifest_model(&manifest, "distil-large-v2").unwrap()["folder"], "faster-distil-whisper-large-v2");
+        assert!(manifest_model(&manifest, "large-v3").is_none());
+    }
+}

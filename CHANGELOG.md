@@ -1,5 +1,11 @@
 # 更新记录
 
+## [2.4.1] - 2026-12-19
+
+- **修复选择多语言 `large-v2` 却下载成 `distil-large-v2`**：清单匹配从“alias 相等或 id 以 `-alias` 结尾”改为**只按完整 alias 精确匹配**。此前 distil 清单位置更靠前，`large-v2` 被歧义匹配到了英文专用 distil。
+- 新增回归测试，模拟 distil 排在前的真实清单顺序，确认 `large-v2` 指向 `faster-whisper-large-v2`，`distil-large-v2` 指向 `faster-distil-whisper-large-v2`。
+- 之前误下载到 `faster-distil-whisper-large-v2` 文件夹的内容不会冒充多语言 large-v2；更新后重新选择 `large-v2` 会下载真正的多语言模型。
+
 ## [2.4.0] - 2026-12-19
 
 - **字幕按句切分，解决高速模式常常一段十几秒、上百字的问题**：Faster-Whisper-XXL 增加 `--sentence --max_line_width 24 --max_line_count 1 --max_comma 24`。在真实 21.04 秒 / 51 字的长 cue 上实测切成 7 条，最长 5.8 秒、最长 15 字。
