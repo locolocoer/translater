@@ -30,6 +30,9 @@ Var DependenciesEdit
 Function .onInit
   ReadEnvStr $0 "JPAI_DEPS_DIR"
   StrCpy $DependenciesDir $0
+  StrCmp $DependenciesDir "" 0 InitDone
+  StrCpy $DependenciesDir "$INSTDIR\dependencies"
+InitDone:
 FunctionEnd
 
 Function DirectoryLeave
