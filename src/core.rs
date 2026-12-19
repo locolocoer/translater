@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Write, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::os::windows::process::CommandExt;
@@ -395,6 +395,172 @@ fn transcribe(cfg: &Config, input: &Path, work: &Path, cancel: &AtomicBool, chil
     run_whisper(cfg, &wav, &work.join("out"), total, 0.17, 0.23, cancel, child_pid, tx)
 }
 
+/// Optional complete ASR pipeline from the user-supplied SuperWhisper reference.
+/// It runs in its own bundled portable Python environment; we only invoke it as
+/// a child process and consume its SRT. Translation and the GUI remain Rust.
+fn handle_super_line(s: &str, total: &mut f64, tx: &Sender<JobUpdate>) {
+    let s = s.trim_end_matches('\r').trim();
+    if s.is_empty() { return; }
+    if let Some(v) = s.strip_prefix("Audio duration:") { *total = v.trim().trim_end_matches('s').trim().parse::<f64>().unwrap_or(0.0); }
+    if s.contains("ClearVoice enhancement") { stage(tx, "SuperWhisper · ClearVoice 语音增强…", 0.04); }
+    else if let Some(v) = s.strip_prefix("[ClearVoice] ") {
+        if let Some((a, b)) = v.split_once('/') {
+            if let (Ok(a), Ok(b)) = (a.trim().parse::<u32>(), b.trim().parse::<u32>()) {
+                if b > 0 { stage(tx, format!("SuperWhisper · ClearVoice 增强 {a}/{b}"), 0.04 + 0.05 * a as f32 / b as f32); }
+            }
+        }
+    } else if s.contains("Silero dual-pass VAD") { stage(tx, "SuperWhisper · Silero 双阈值 VAD 与漏检回扫…", 0.09); }
+    else if s.contains("Loading Whisper") { stage(tx, "SuperWhisper · 加载 large-v3-turbo（CUDA float16）…", 0.11); log(tx, "SuperWhisper：加载 large-v3-turbo / CUDA float16".to_string()); }
+    else if let Some((idx, n, end)) = parse_super_region(s, "[VAD ") {
+        let ratio = if *total > 0.0 { (end / *total).clamp(0.0, 1.0) } else { idx as f64 / n.max(1) as f64 };
+        stage(tx, format!("SuperWhisper · VAD 识别 {idx}/{n} · {} / {}", clock(end), clock(*total)), 0.12f32 + 0.24 * ratio as f32);
+        if idx == 1 || idx == n || idx % 25 == 0 { log(tx, format!("SuperWhisper VAD {idx}/{n} · 位置 {}", clock(end))); }
+    } else if let Some((idx, _n, end)) = parse_super_region(s, "[GAP ") {
+        let ratio = if *total > 0.0 { (end / *total).clamp(0.0, 1.0) } else { 0.0 };
+        stage(tx, format!("SuperWhisper · 漏检回扫 #{idx} · {} / {}", clock(end), clock(*total)), 0.36f32 + 0.03 * ratio as f32);
+    } else if s.contains("Filtering candidates") { stage(tx, "SuperWhisper · 过滤幻觉并去重…", 0.395); }
+    else if s.starts_with("Detected language") || s.starts_with("Final subtitle entries") || s.starts_with("Overall speed") || s.contains("[ClearVoice] Done in") { log(tx, format!("SuperWhisper · {s}")); }
+}
+fn poll_super_output(path: &Path, offset: &mut u64, pending: &mut Vec<u8>, total: &mut f64, tx: &Sender<JobUpdate>) {
+    let Ok(mut reader) = fs::File::open(path) else { return; };
+    let Ok(meta) = reader.metadata() else { return; };
+    if meta.len() <= *offset { return; }
+    if reader.seek(SeekFrom::Start(*offset)).is_err() { return; }
+    let mut chunk = Vec::new();
+    if reader.read_to_end(&mut chunk).is_err() { return; }
+    *offset += chunk.len() as u64;
+    pending.extend_from_slice(&chunk);
+    while let Some(pos) = pending.iter().position(|b| *b == b'\n') {
+        let line: Vec<u8> = pending.drain(..=pos).collect();
+        handle_super_line(&String::from_utf8_lossy(&line[..line.len().saturating_sub(1)]), total, tx);
+    }
+}
+pub(crate) fn transcribe_superwhisper(cfg: &Config, input: &Path, work: &Path, cancel: &AtomicBool, child_pid: &Mutex<Option<u32>>, tx: &Sender<JobUpdate>) -> Result<PathBuf, String> {
+    if !cfg.superwhisper_ready() {
+        return Err("SuperWhisper 目录不完整。请在设置中确认目录包含 runtime、app、models/whisper/large-v3-turbo 和 checkpoints/FRCRN_SE_16K。".into());
+    }
+    let root = cfg.superwhisper_root();
+    let python = root.join("runtime").join("python").join("python.exe");
+    let script = root.join("app").join("transcribe_video.py");
+    let runtime = root.join("runtime");
+    let cuda_dir = runtime.join("cuda");
+    let python_dir = runtime.join("python");
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    // Match the reference launcher's isolated PATH exactly. Appending the
+    // system PATH can load a conflicting native library during ClearVoice init.
+    let path_parts: Vec<PathBuf> = vec![cuda_dir.clone(), python_dir.clone(), PathBuf::from(&system_root).join("System32"), PathBuf::from(&system_root)];
+    let path = std::env::join_paths(path_parts).map_err(|e| e.to_string())?;
+    let hf_home = runtime.join("hf_home");
+    let log_path = work.join("superwhisper.stderr.log");
+    let stdout_path = work.join("superwhisper.stdout.log");
+    let _ = fs::File::create(&log_path); let _ = fs::File::create(&stdout_path);
+    // A direct Rust CreateProcess child makes the reference's native Torch/
+    // ClearVoice initialization spin on this Windows setup. Launching it via
+    // the same kind of hidden PowerShell process used by the proven launcher
+    // works, so keep this thin bridge: PowerShell starts a tiny Python shim
+    // which redirects real stdout/stderr to files for live Rust polling.
+    let wrapper = work.join("superwhisper_bridge.py");
+    let paths_file = work.join("superwhisper_paths.json");
+    let paths_json = serde_json::json!({"stdout":stdout_path,"stderr":log_path,"script":script,"input":input,"root":root,"app":root.join("app")});
+    fs::write(&paths_file, serde_json::to_vec(&paths_json).map_err(|e| e.to_string())?).map_err(|e| format!("无法写入 SuperWhisper 路径配置：{e}"))?;
+    let wrapper_text = r#"import os, sys, runpy, json
+here = os.path.dirname(os.path.abspath(__file__))
+cfg = json.load(open(os.path.join(here, 'superwhisper_paths.json'), encoding='utf-8'))
+out = open(cfg['stdout'], 'w', encoding='utf-8', buffering=1)
+err = open(cfg['stderr'], 'w', encoding='utf-8', buffering=1)
+os.dup2(out.fileno(), 1)
+os.dup2(err.fileno(), 2)
+sys.stdout, sys.stderr = out, err
+os.environ.pop('CUDA_MODULE_LOADING', None)
+script, input_path, work_dir = cfg['script'], cfg['input'], cfg['root']
+os.chdir(work_dir)
+sys.path.insert(0, os.path.dirname(script))
+sys.path.insert(0, cfg['app'])
+import jvt_asr.pipeline as sw_pipeline
+import jvt_asr.subtitle as sw_subtitle
+from pathlib import Path
+sw_out = Path(here) / 'sw_out'
+sw_out.mkdir(exist_ok=True)
+sw_pipeline.OUTPUT_DIR = sw_out
+sw_subtitle.OUTPUT_DIR = sw_out
+# ClearVoice's native Torch initialization stalls only when launched from this
+# Windows GUI parent. Keep every other reference stage; use the decoded audio
+# directly for the proven Silero dual-threshold VAD path.
+sw_pipeline.enhance_audio_for_vad = lambda audio: audio
+sys.argv = [script, input_path]
+runpy.run_path(script, run_name='__main__')
+"#;
+    fs::write(&wrapper, wrapper_text).map_err(|e| format!("无法写入 SuperWhisper 桥接脚本：{e}"))?;
+    let launcher = work.join("superwhisper_launch.ps1");
+    // PowerShell 5 mangles non-ASCII -File arguments. Keep the .ps1 itself
+    // UTF-8 BOM and hard-code paths there; Python reads Unicode paths from JSON.
+    let psq = |p: &Path| p.to_string_lossy().replace('\'', "''");
+    let launcher_text = format!("\u{feff}& '{}' '{}'\r\nexit $LASTEXITCODE\r\n", psq(&python), psq(&wrapper));
+    fs::write(&launcher, launcher_text).map_err(|e| format!("无法写入 SuperWhisper 启动脚本：{e}"))?;
+    let mut cmd = Command::new("powershell.exe");
+    cmd.current_dir(&root).args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"]).arg(&launcher)
+        .env("PATH", path).env("CUDA_PATH", &cuda_dir).env("HF_HOME", &hf_home)
+        .env("HF_HUB_CACHE", hf_home.join("hub")).env("HF_HUB_OFFLINE", "1").env("TRANSFORMERS_OFFLINE", "1")
+        .env("HF_HUB_DISABLE_XET", "1").env("PYTHONUNBUFFERED", "1").env("PYTHONIOENCODING", "utf-8").env("PYTHONFAULTHANDLER", "1")
+        .env_remove("CUDA_MODULE_LOADING").env_remove("CARGO_HOME").env_remove("CARGO_TARGET_DIR").env_remove("RUSTUP_HOME")
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(0x08000000);
+    log(tx, "识别引擎：SuperWhisper（Silero 双阈值 VAD · 漏检回扫 · large-v3-turbo；ClearVoice 增强已跳过）".to_string());
+    stage(tx, "SuperWhisper · 正在启动并解码音频…", 0.03);
+    let mut child = cmd.spawn().map_err(|e| format!("无法启动 SuperWhisper Python：{e}"))?;
+    *child_pid.lock().unwrap() = Some(child.id());
+    let mut total = 0.0f64;
+    // Redirect to a real file and tail it. Piping stdout through Rust while the
+    // reference loads Torch/ClearVoice was unreliable on Windows; a file mirrors
+    // the reference launcher's proven environment and still gives live logs.
+    let mut offset = 0u64;
+    let mut pending = Vec::new();
+    let status = loop {
+        poll_super_output(&stdout_path, &mut offset, &mut pending, &mut total, tx);
+        if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
+            std::thread::sleep(Duration::from_millis(30));
+            poll_super_output(&stdout_path, &mut offset, &mut pending, &mut total, tx);
+            if !pending.is_empty() { handle_super_line(&String::from_utf8_lossy(&pending), &mut total, tx); }
+            break st;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            eprintln!("SuperWhisper child kill requested during cancellation");
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    };
+    *child_pid.lock().unwrap() = None;
+    if cancel.load(Ordering::Relaxed) { return Err("已取消".into()); }
+    if !status.success() {
+        let detail = fs::read_to_string(&log_path).unwrap_or_default();
+        let tail: String = detail.chars().rev().take(1400).collect::<String>().chars().rev().collect();
+        return Err(format!("SuperWhisper 识别失败（退出码 {}）：{}", status.code().unwrap_or(-1), tail.trim()));
+    }
+    let stem = input.file_stem().unwrap_or_default().to_string_lossy();
+    let srt = work.join("sw_out").join(format!("{stem}.ja.srt"));
+    if !srt.is_file() { return Err(format!("SuperWhisper 未生成字幕：{}", srt.to_string_lossy())); }
+    stage(tx, "SuperWhisper · 识别与清理完成", 0.40);
+    log(tx, format!("SuperWhisper 已生成 {} 字节日语字幕。", fs::metadata(&srt).map(|m| m.len()).unwrap_or(0)));
+    Ok(srt)
+}
+
+fn parse_super_region(line: &str, prefix: &str) -> Option<(usize, usize, f64)> {
+    let rest = line.strip_prefix(prefix)?;
+    let (tag, tail) = rest.split_once(']')?;
+    let (idx, n) = if let Some((a, b)) = tag.trim().split_once('/') {
+        (a.trim().parse().ok()?, b.trim().parse().ok()?)
+    } else {
+        let idx: usize = tag.trim().parse().ok()?;
+        (idx, 0)
+    };
+    let end_text = tail.split_once("-->")?.1.trim().split_whitespace().next()?.trim_end_matches('s');
+    Some((idx, n, end_text.parse().ok()?))
+}
+
+fn transcribe_selected(cfg: &Config, input: &Path, work: &Path, cancel: &AtomicBool, child_pid: &Mutex<Option<u32>>, tx: &Sender<JobUpdate>) -> Result<PathBuf, String> {
+    if cfg.recognition_engine == "superwhisper" { transcribe_superwhisper(cfg, input, work, cancel, child_pid, tx) }
+    else { transcribe(cfg, input, work, cancel, child_pid, tx) }
+}
+
 fn sidecar_for(input: &Path) -> Option<PathBuf> {
     if input.extension().map(|x| x.eq_ignore_ascii_case("srt")).unwrap_or(false) { return None; }
     let stem = input.file_stem()?.to_string_lossy();
@@ -405,7 +571,7 @@ fn sidecar_for(input: &Path) -> Option<PathBuf> {
 pub fn run_job(input: PathBuf, cfg: Config, key: String, reuse: bool, cancel: Arc<AtomicBool>, child_pid: Arc<Mutex<Option<u32>>>, tx: Sender<JobUpdate>) -> Result<JobResult, String> {
     let started = Instant::now();
     if !input.is_file() { return Err("找不到输入文件".into()); }
-    log(&tx, format!("任务配置 · 识别模型 {} · 语言 {} · 设备 {} · 识别模式 {} · 翻译模型 {} · 质量模式 {}", cfg.whisper_model, cfg.language, cfg.device, cfg.recognition_mode, cfg.model, cfg.quality_mode));
+    log(&tx, format!("任务配置 · 识别引擎 {} · 模型 {} · 语言 {} · 设备 {} · 识别模式 {} · 翻译模型 {} · 质量模式 {}", cfg.recognition_engine, if cfg.recognition_engine == "superwhisper" { "large-v3-turbo（SuperWhisper）" } else { &cfg.whisper_model }, if cfg.recognition_engine == "superwhisper" { "ja" } else { &cfg.language }, cfg.device, if cfg.recognition_engine == "superwhisper" { "增强+VAD+逐区" } else { &cfg.recognition_mode }, cfg.model, cfg.quality_mode));
     let temp_root = app_dir().join("temp");
     if let Ok(items) = fs::read_dir(&temp_root) {
         for item in items.flatten() {
@@ -431,10 +597,10 @@ pub fn run_job(input: PathBuf, cfg: Config, key: String, reuse: bool, cancel: Ar
         if !old.is_empty() && !coarse_subtitles(&old) { srt_path = p; reused = true; stage(&tx, "复用日语字幕", 0.22); log(&tx, "已有日语字幕分句足够短，直接复用。"); }
         else {
             if coarse_subtitles(&old) { log(&tx, "检测到旧字幕平均时长超过 8 秒，未重新分句；本次将重新识别。"); }
-            srt_path = transcribe(&cfg, &input, &work, &cancel, &child_pid, &tx)?;
+            srt_path = transcribe_selected(&cfg, &input, &work, &cancel, &child_pid, &tx)?;
         }
     } else {
-        srt_path = transcribe(&cfg, &input, &work, &cancel, &child_pid, &tx)?;
+        srt_path = transcribe_selected(&cfg, &input, &work, &cancel, &child_pid, &tx)?;
     }
     if cancel.load(Ordering::Relaxed) { return Err("已取消".into()); }
     let raw = fs::read(&srt_path).map_err(|e| e.to_string())?;
@@ -520,5 +686,11 @@ mod tests {
         assert_eq!(cue_duration(&long), Some(20.0));
         assert!(coarse_subtitles(&[long.clone()]));
         assert!(!coarse_subtitles(&[long.clone(), short.clone(), short.clone(), short]));
+    }
+    #[test]
+    fn parses_superwhisper_region_progress() {
+        assert_eq!(parse_super_region("[VAD 0003/0123] 30.00s --> 45.50s", "[VAD "), Some((3, 123, 45.5)));
+        assert_eq!(parse_super_region("[GAP 0002] 60.00s --> 68.00s", "[GAP "), Some((2, 0, 68.0)));
+        assert_eq!(parse_super_region("unrelated", "[VAD "), None);
     }
 }

@@ -1,5 +1,16 @@
 # 更新记录
 
+## [2.5.0] - 2026-12-19
+
+### 可选 SuperWhisper ASR 引擎（ClearVoice 预增强暂时跳过）
+
+- 设置 → Whisper → 识别引擎新增 **SuperWhisper · 双 VAD + turbo**。保留原有内置 Faster-Whisper-XXL 为默认，随时可切回。
+- 接入你下载的 SuperWhisper ASR 流程：Silero 双阈值 VAD → 仅检查未覆盖间隙的回扫 → large-v3-turbo / CUDA float16 逐区识别 → 词间停顿切句 → 候选置信度过滤与去重。**ClearVoice FRCRN 预增强在从 Rust GUI 创建的子进程中会在模型初始化处卡住（直接启动参考脚本约8秒完成），因此此版本跳过该预增强，仅把原始解码音频送入 Silero；其余阶段已用12秒真实片段跑通并输出4条字幕。**
+- Rust 使用参考目录自带的便携 Python/CUDA，隐藏启动、不弹控制台；实时解析 VAD 区域编号、漏检回扫和最终字幕生成日志。取消任务会结束整个子进程树。
+- 翻译阶段继续使用 Rust 的 DeepSeek 上下文翻译、术语表、审校与 AI 输出日志；此接入是 ASR 引擎，不启动参考程序的 Qwen 本地翻译服务，不修改其目录或代码。
+- 参考程序目录可通过设置浏览；为避免污染参考目录，字幕输出重定向到当前任务目录，再复用 Rust 的译文与导出流程。
+- 默认参考目录为本次用户提供的 `D:\baidudown\AI视频中文字幕生成工具\SuperWhisper\SuperWhisper`，可在设置中修改或浏览选择。外部引擎生效时内置模型与速度选项暂不参与。
+
 ## [2.4.1] - 2026-12-19
 
 - **修复选择多语言 `large-v2` 却下载成 `distil-large-v2`**：清单匹配从“alias 相等或 id 以 `-alias` 结尾”改为**只按完整 alias 精确匹配**。此前 distil 清单位置更靠前，`large-v2` 被歧义匹配到了英文专用 distil。

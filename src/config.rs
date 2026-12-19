@@ -51,6 +51,8 @@ pub struct Config {
     pub review_model: String,
     pub glossary: String,
     pub recognition_mode: String,
+    pub recognition_engine: String,
+    pub superwhisper_dir: String,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -66,6 +68,8 @@ impl Default for Config {
             review_model: "deepseek-reasoner".into(),
             glossary: String::new(),
             recognition_mode: "fast".into(),
+            recognition_engine: "builtin".into(),
+            superwhisper_dir: r"D:\baidudown\AI视频中文字幕生成工具\SuperWhisper\SuperWhisper".into(),
         }
     }
 }
@@ -94,6 +98,8 @@ impl Config {
         if c.quality_mode != "precise" { c.quality_mode = "standard".into(); }
         if c.review_model.trim().is_empty() { c.review_model = "deepseek-reasoner".into(); }
         if c.recognition_mode != "quality" { c.recognition_mode = "fast".into(); }
+        if c.recognition_engine != "superwhisper" { c.recognition_engine = "builtin".into(); }
+        if c.superwhisper_dir.trim().is_empty() { c.superwhisper_dir = Config::default().superwhisper_dir; }
         c
     }
     pub fn save(&self) -> Result<(), String> {
@@ -116,6 +122,15 @@ impl Config {
         let d = self.model_dir();
         d.join("model.bin").is_file() && d.join("config.json").is_file()
             && (d.join("tokenizer.json").is_file() || d.join("vocabulary.json").is_file())
+    }
+    pub fn superwhisper_root(&self) -> PathBuf { PathBuf::from(&self.superwhisper_dir) }
+    pub fn superwhisper_ready(&self) -> bool {
+        let r = self.superwhisper_root();
+        r.join("runtime").join("python").join("python.exe").is_file()
+            && r.join("app").join("transcribe_video.py").is_file()
+            && r.join("models").join("whisper").join("large-v3-turbo").join("model.bin").is_file()
+            && r.join("checkpoints").join("FRCRN_SE_16K").join("last_best_checkpoint").is_file()
+            && r.join("runtime").join("cuda").is_dir()
     }
 }
 

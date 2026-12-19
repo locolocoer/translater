@@ -7,8 +7,8 @@ Rust 原生 Windows 字幕工坊：本机 Whisper 识别 → DeepSeek 翻译 →
 
 ## 下载
 
-- **安装向导（推荐）**：[JpAi-Studio-Setup-v2.4.1.exe](https://github.com/locolocoer/translater/releases/download/v2.4.1/JpAi-Studio-Setup-v2.4.1.exe)
-- **便携 EXE**：[JpAi-Studio-v2.4.1.exe](https://github.com/locolocoer/translater/releases/download/v2.4.1/JpAi-Studio-v2.4.1.exe)
+- **安装向导（推荐）**：[JpAi-Studio-Setup-v2.5.0.exe](https://github.com/locolocoer/translater/releases/download/v2.5.0/JpAi-Studio-Setup-v2.5.0.exe)
+- **便携 EXE**：[JpAi-Studio-v2.5.0.exe](https://github.com/locolocoer/translater/releases/download/v2.5.0/JpAi-Studio-v2.5.0.exe)
 
 程序界面与后台全部是 Rust：`eframe/egui` 原生窗口，不携带 Python 运行时。安装后的 EXE 约 7.8 MB。
 
@@ -41,6 +41,7 @@ model\faster-whisper-large-v3\model.bin
 - **AI 输出日志**：主界面实时显示每批原文、初译和精细模式审校定稿；记录实际使用的识别/翻译模型、重试与错误。日志只在本机界面显示。
 - **模型映射**：下载清单只按完整 alias 精确匹配；`large-v2` 始终对应多语言 `faster-whisper-large-v2`，不会与英文专用 `distil-large-v2` 混淆。
 - **字句切分**：识别启用 `--sentence --max_line_width 24 --max_line_count 1 --max_comma 24`，每句形成独立短 cue；平均超过 8 秒的旧粗粒度字幕不复用。
+- **可选 SuperWhisper ASR 引擎**：设置中选择参考程序根目录后，可调用其便携 Python 的 Silero 双阈值 VAD、漏检回扫、large-v3-turbo float16、词间停顿切句、幻觉过滤去重；输出重定向到任务目录。ClearVoice 预增强在本机 Rust 子进程中会卡住，当前版本跳过该步骤。
 - 不保存字幕内容到仓库或上传视频/音频；仅字幕文本发送给 DeepSeek。
 
 ## 模型
@@ -64,7 +65,7 @@ OSS 镜像（公开只读）：
 
 启动时读取 OSS `latest.json`，失败回退 GitHub Releases。发现新版本后由用户确认；下载完成后校验大小与 SHA-256，PowerShell 助手等待旧进程退出、备份旧 EXE、替换并重启。`engine`、`model` 与 `%LOCALAPPDATA%\JpAiStudio` 数据不会被覆盖。
 
-发布：同步 `Cargo.toml` 版本与 `CHANGELOG.md`，推送 `vX.Y.Z` tag。`Release & Auto Update` 在 Windows runner 上执行 `cargo test --locked`、`cargo build --release --locked`、NSIS 打包，并生成 `latest.json`；配置了 OSS Secrets 时上传 EXE、安装包与更新清单。当前 `v2.4.1` 的 CI、资产发布、Release 均已成功。
+发布：同步 `Cargo.toml` 版本与 `CHANGELOG.md`，推送 `vX.Y.Z` tag。`Release & Auto Update` 在 Windows runner 上执行 `cargo test --locked`、`cargo build --release --locked`、NSIS 打包，并生成 `latest.json`；配置了 OSS Secrets 时上传 EXE、安装包与更新清单。当前 `v2.5.0` 的 CI、资产发布、Release 均已成功。
 
 ## 模型镜像 CI
 
@@ -88,7 +89,7 @@ NSIS 脚本：`installer/JpAiStudio.nsi`。本地构建安装向导：
 
 ```powershell
 makensis /DVERSION=2.0.0 /DSOURCE_EXE=target\release\JpAiStudio.exe `
-  "/DSOURCE_ICO=dist\SubtitleTranslate - JpAi.ico" /DOUT_FILE=JpAi-Studio-Setup-v2.4.1.exe installer\JpAiStudio.nsi
+  "/DSOURCE_ICO=dist\SubtitleTranslate - JpAi.ico" /DOUT_FILE=JpAi-Studio-Setup-v2.5.0.exe installer\JpAiStudio.nsi
 ```
 
 源码结构：`src/main.rs`（egui 界面与后台线程）、`src/config.rs`（配置/DPAPI/路径）、`src/core.rs`（Whisper、DeepSeek、SRT、缓存）、`src/updater.rs`（自更新、OSS 下载、解压/校验）。`tools/*.py` 仅为 CI 资产镜像脚本，不属于应用运行时。
