@@ -98,8 +98,9 @@ class UpdateTests(unittest.TestCase):
         new.write_bytes(b"new")
         script = updater.write_swap_script(target, new, 999999, self.root / "updates")
         text = script.read_text(encoding="utf-8-sig")
-        self.assertIn(str(target), text)
-        self.assertIn(str(new), text)
+        # write_swap_script resolves paths (on GitHub runners 8.3 names can expand).
+        self.assertIn(str(target.resolve()), text)
+        self.assertIn(str(new.resolve()), text)
         self.assertIn("999999", text)
         self.assertIn("Move-Item", text)
         self.assertIn("Start-Process", text)
