@@ -48,6 +48,7 @@ struct Studio {
     update_busy: bool, update_progress: f32, update_status: String, update_cancel: Option<Arc<AtomicBool>>, auto_checked: bool,
     show_deps: bool, deps_manifest: Option<serde_json::Value>, deps_busy: bool, deps_loading: bool,
     deps_status: String, deps_progress: f32, deps_cancel: Option<Arc<AtomicBool>>, saved_note: String,
+    job_log: String,
 }
 
 fn font_setup(ctx: &egui::Context) {
@@ -95,7 +96,7 @@ impl Studio {
             result: None, cancel: Arc::new(AtomicBool::new(false)), child_pid: Arc::new(Mutex::new(None)), tx, rx, job_rx: None, ctx: Some(cc.egui_ctx.clone()),
             update_checking: false, update_note: String::new(), offer: None, show_update: false, update_busy: false, update_progress: 0.0,
             update_status: String::new(), update_cancel: None, auto_checked: false, show_deps: false, deps_manifest: None, deps_busy: false,
-            deps_loading: false, deps_status: String::new(), deps_progress: 0.0, deps_cancel: None, saved_note: String::new() }
+            deps_loading: false, deps_status: String::new(), deps_progress: 0.0, deps_cancel: None, saved_note: String::new(), job_log: String::new() }
     }
     fn model_alias(&self) -> String { self.draft.whisper_model.clone() }
     fn selected_model(&self) -> Option<CatalogModel> { updater::catalog().into_iter().find(|m| m.alias() == self.draft.whisper_model) }
@@ -156,7 +157,7 @@ impl Studio {
         if self.needs_deps() { self.error = Some("请先安装缺少的识别组件".into()); self.load_deps(); return; }
         if self.api_key.trim().is_empty() { self.error = Some("请先在设置中填写 DeepSeek API Key".into()); return; }
         self.save_config(); if self.error.is_some() { return; }
-        self.running = true; self.progress = 0.0; self.error = None; self.result = None; self.status = "准备中".into();
+        self.running = true; self.progress = 0.0; self.error = None; self.result = None; self.status = "准备中".into(); self.job_log.clear();
         self.cancel.store(false, Ordering::Relaxed);
         let cfg = self.draft.clone(); let key = self.api_key.trim().to_string(); let reuse = self.reuse;
         let cancel = self.cancel.clone(); let child_pid = self.child_pid.clone(); let tx = self.tx.clone(); let ctx = self.ctx.clone().unwrap();
@@ -172,10 +173,9 @@ impl Studio {
         self.status = "正在取消…".into();
     }
     fn handle_bg(&mut self, ctx: &egui::Context) {
-        if let Some(rx) = &self.job_rx {
-            while let Ok(JobUpdate { kind, message, progress }) = rx.try_recv() {
-                if kind == "stage" { self.status = message; self.progress = progress; } else if kind == "log" { self.status = message; }
-            }
+        let updates: Vec<JobUpdate> = self.job_rx.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
+        for JobUpdate { kind, message, progress } in updates {
+            if kind == "stage" { self.status = message; self.progress = progress; } else if kind == "log" { self.push_job_log(&message); }
         }
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
@@ -183,9 +183,9 @@ impl Studio {
                 Bg::JobDone(result) => {
                     self.job_rx = None;
                     self.running = false; self.progress = 1.0;
-                    match result { Ok(r) => { self.status = format!("完成 · {} 条 · {:.1} 秒", r.cues, r.seconds); self.result = Some(r); },
-                        Err(e) if e == "已取消" => { self.status = "已取消".into(); self.progress = 0.0; },
-                        Err(e) => { self.error = Some(e); self.status = String::new(); self.progress = 0.0; } }
+                    match result { Ok(r) => { self.status = format!("完成 · {} 条 · {:.1} 秒", r.cues, r.seconds); self.push_job_log(&format!("任务完成：{} 条字幕，用时 {:.1} 秒。", r.cues, r.seconds)); self.result = Some(r); },
+                        Err(e) if e == "已取消" => { self.status = "已取消".into(); self.progress = 0.0; self.push_job_log("任务已取消。"); },
+                        Err(e) => { self.push_job_log(&format!("任务失败：{e}")); self.error = Some(e); self.status = String::new(); self.progress = 0.0; } }
                 }
                 Bg::UpdateCheck(r) => {
                     self.update_checking = false;
@@ -211,6 +211,21 @@ impl Studio {
                         Err(e) if e == "已取消" => self.deps_status = "已取消".into(), Err(e) => self.deps_status = format!("安装失败：{e}") }
                 }
             }
+        }
+    }
+    fn push_job_log(&mut self, message: &str) {
+        let message = message.trim();
+        if message.is_empty() { return; }
+        if !self.job_log.is_empty() { self.job_log.push('\n'); }
+        self.job_log.push_str(message);
+        self.job_log.push_str("\n\n");
+        // Keep the live view bounded; translations for a very long video can be
+        // large. The exported subtitle files always contain the complete result.
+        const MAX: usize = 160_000;
+        if self.job_log.len() > MAX {
+            let mut cut = self.job_log.len() - MAX;
+            while cut < self.job_log.len() && !self.job_log.is_char_boundary(cut) { cut += 1; }
+            self.job_log.drain(..cut);
         }
     }
     fn sidebar(&mut self, root: &mut egui::Ui) {
@@ -259,7 +274,8 @@ impl Studio {
                         .fill(if active { ACCENT_SOFT } else { Color32::from_rgb(246, 247, 250) })
                         .stroke(if active { Stroke::new(1.0, ACCENT) } else { Stroke::NONE })
                         .corner_radius(7).min_size(Vec2::new(44.0, 26.0));
-                    if ui.add(button).on_hover_text(format!("{}  ·  {}", m.id, updater::human_size(m.total_size))).clicked() {
+                    let hover = if self.running { "正在执行任务；完成后才能切换识别模型".to_string() } else { format!("{}  ·  {}", m.id, updater::human_size(m.total_size)) };
+                    if ui.add_enabled(!self.running, button).on_hover_text(hover).clicked() {
                         chosen = Some(m.clone());
                     }
                 }
@@ -331,6 +347,7 @@ impl Studio {
             if let Some(m) = self.selected_model() {
                 let status = if self.draft.model_ready() { RichText::new("已安装").color(GREEN) } else { RichText::new("尚未下载，点击“安装”获取").color(AMBER) };
                 ui.horizontal(|ui| { ui.label(RichText::new(format!("{}  ·  {}  ·  {}", m.id, if m.supports_japanese { "多语言" } else { "仅英文" }, updater::human_size(m.total_size))).size(11.0).color(SUB)); ui.label(status.size(11.0)); });
+                if !m.supports_japanese { ui.label(RichText::new("仅英文模型，只适合英语视频；日语视频请选择上方“日语 / 多语言”中的模型（如 large-v3）。").size(11.0).color(AMBER)); }
             }
         });
         ui.add_space(12.0);
@@ -340,6 +357,21 @@ impl Studio {
             if ui.add(secondary("取消")).clicked() { self.cancel_job(); }
         } else if ui.add(primary(if self.result.is_some() { "重新生成字幕" } else { "开始生成字幕" })).clicked() { self.start_job(); }
         if let Some(err) = &self.error { ui.add_space(6.0); ui.label(RichText::new(err).size(13.0).color(RED)); }
+        if !self.job_log.is_empty() {
+            ui.add_space(12.0);
+            card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("AI 输出日志").size(15.0).strong());
+                    if self.running { ui.spinner(); ui.label(RichText::new("实时输出 · 仅在本机显示").size(11.0).color(ACCENT)); }
+                    else { ui.label(RichText::new(format!("本次日志 · {} 字符", self.job_log.chars().count())).size(11.0).color(SUB)); }
+                });
+                egui::ScrollArea::vertical().id_salt("job-output-log").max_height(300.0).auto_shrink([false, false]).stick_to_bottom(self.running).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(egui::Label::new(RichText::new(&self.job_log).size(12.0).color(TEXT)).wrap());
+                });
+            });
+        }
         if let Some(r) = &self.result {
             ui.add_space(10.0);
             egui::Frame::new().fill(GREEN_SOFT).corner_radius(12).inner_margin(14).show(ui, |ui| {
@@ -534,6 +566,6 @@ mod tests {
     }
     #[test]
     fn version_and_hashes() {
-        assert_eq!(config::VERSION, "2.2.2"); assert_eq!(core::sha256(b"abc").len(), 64); assert!(updater::human_size(1073741824).contains("GB"));
+        assert_eq!(config::VERSION, "2.3.0"); assert_eq!(core::sha256(b"abc").len(), 64); assert!(updater::human_size(1073741824).contains("GB"));
     }
 }

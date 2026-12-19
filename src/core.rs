@@ -116,16 +116,17 @@ fn review_user(cfg: &Config, texts: &[String], before: &[String], after: &[Strin
 
 /// Translate one fixed-size batch. Context is read-only; if a structured batch
 /// response fails, retry each target with the other target lines as context.
-fn translate_batch(cfg: &Config, key: &str, texts: &[String], before: &[String], after: &[String]) -> Result<Vec<String>, String> {
+fn translate_batch(cfg: &Config, key: &str, texts: &[String], before: &[String], after: &[String], tx: &Sender<JobUpdate>) -> Result<Vec<String>, String> {
     let user = translate_user(cfg, texts, before, after)?;
     let mut last_err = String::new();
     for attempt in 0..3 {
         match request_array(cfg, key, &cfg.model, TRANSLATE_SYSTEM, &user) {
             Ok(v) => return Ok(v),
-            Err(e) => { last_err = e; if attempt < 2 { std::thread::sleep(Duration::from_millis(700 * (attempt as u64 + 1))); } }
+            Err(e) => { last_err = e; log(tx, format!("翻译请求失败（第 {} 次）：{}", attempt + 1, last_err)); if attempt < 2 { std::thread::sleep(Duration::from_millis(700 * (attempt as u64 + 1))); } }
         }
     }
     if texts.len() > 1 {
+        log(tx, "整批返回格式异常，改为逐条翻译".to_string());
         let mut singles = Vec::new();
         for i in 0..texts.len() {
             let mut ctx_before = before.to_vec(); ctx_before.extend(texts[..i].iter().cloned());
@@ -137,6 +138,7 @@ fn translate_batch(cfg: &Config, key: &str, texts: &[String], before: &[String],
         }
         return Ok(singles);
     }
+    log(tx, format!("翻译失败，已重试：{}", last_err));
     Err(last_err)
 }
 fn review_batch(cfg: &Config, key: &str, texts: &[String], before: &[String], after: &[String], draft: &[String]) -> Result<Vec<String>, String> {
@@ -151,6 +153,7 @@ fn translate(cues: &[Cue], cfg: &Config, key: &str, cancel: &AtomicBool, tx: &Se
     let mut hits = 0usize;
     let chunk_size = cfg.chunk_size.clamp(1, 24);
     let total = cues.len();
+    let total_batches = (total + chunk_size - 1) / chunk_size.max(1);
     let sources: Vec<String> = cues.iter().map(cue_source).collect();
     let mut start = 0usize;
     while start < total {
@@ -163,27 +166,49 @@ fn translate(cues: &[Cue], cfg: &Config, key: &str, cancel: &AtomicBool, tx: &Se
         let after = sources[end..(end + 3).min(total)].to_vec();
         let batch_context = serde_json::to_string(&(&before, &texts, &after)).unwrap_or_default();
         let keys: Vec<String> = texts.iter().map(|t| cache_key(cfg, t, &batch_context, "final")).collect();
+        let batch_no = start / chunk_size + 1;
         if keys.iter().all(|k| cache.contains_key(k)) {
             for (offset, k) in keys.iter().enumerate() { out[start + offset] = cache.get(k).cloned().unwrap_or_default(); hits += 1; }
+            log(tx, format!("第 {batch_no}/{total_batches} 批 · 命中本地缓存（{} 条）", texts.len()));
             start = end;
             continue;
         }
-        let draft = translate_batch(cfg, key, &texts, &before, &after)?;
+        log(tx, format!("━━ 第 {batch_no}/{total_batches} 批 · {}–{} 条 · 模型 {} ━━", start + 1, end, cfg.model));
+        let draft = translate_batch(cfg, key, &texts, &before, &after, tx)?;
         api_lines += texts.len();
+        let mut shown = String::from("【初译】\n");
+        for (offset, (src, dst)) in texts.iter().zip(draft.iter()).enumerate() {
+            shown.push_str(&format!("{:04}  原文：{}\n     初译：{}\n", start + offset + 1, src.trim(), dst.trim()));
+        }
+        log(tx, shown);
         let final_texts = if cfg.quality_mode == "precise" {
             stage(tx, format!("审校 {end} / {total}"), 0.42 + 0.53 * (end as f32 / total.max(1) as f32));
+            log(tx, format!("正在审校第 {batch_no} 批 · 模型 {}", cfg.review_model));
             match review_batch(cfg, key, &texts, &before, &after, &draft) {
                 Ok(reviewed) => { api_lines += texts.len(); reviewed }
-                Err(_) => {
+                Err(e) => {
+                    log(tx, format!("审校模型不可用：{e}"));
                     // A reasoner model may be unavailable on a compatible endpoint.
                     // Retry once with the normal chat model, otherwise keep drafts.
                     match review_batch(&Config { review_model: cfg.model.clone(), ..cfg.clone() }, key, &texts, &before, &after, &draft) {
-                        Ok(reviewed) => { api_lines += texts.len(); reviewed }
-                        Err(_) => draft.clone(),
+                        Ok(reviewed) => { log(tx, format!("已改用 {} 审校", cfg.model)); api_lines += texts.len(); reviewed }
+                        Err(e) => { log(tx, format!("审校失败，保留初译：{e}")); draft.clone() },
                     }
                 }
             }
-        } else { draft };
+        } else { draft.clone() };
+        if cfg.quality_mode == "precise" {
+            let mut changes = String::from("【审校定稿】\n");
+            let mut changed = 0usize;
+            for (offset, (src, (old, new))) in texts.iter().zip(draft.iter().zip(final_texts.iter())).enumerate() {
+                if old.trim() != new.trim() {
+                    changed += 1;
+                    changes.push_str(&format!("{:04}  原文：{}\n     初译：{}\n     定稿：{}\n", start + offset + 1, src.trim(), old.trim(), new.trim()));
+                }
+            }
+            if changed == 0 { changes.push_str("本批审校未修改初译。\n"); }
+            log(tx, changes);
+        }
         for (offset, k) in keys.iter().enumerate() {
             let translated = final_texts[offset].replace('\n', " ").trim().to_string();
             cache.insert(k.clone(), translated.clone());
@@ -194,6 +219,7 @@ fn translate(cues: &[Cue], cfg: &Config, key: &str, cancel: &AtomicBool, tx: &Se
         stage(tx, format!("翻译 {start} / {total}"), 0.42 + 0.53 * (start as f32 / total.max(1) as f32));
     }
     if hits == total && total > 0 { stage(tx, "已命中本地缓存", 0.95); }
+    log(tx, format!("翻译完成：{} 条，模型输出 {} 条次，缓存命中 {} 条。", total, api_lines, hits));
     Ok((out, api_lines, hits))
 }
 
@@ -366,6 +392,7 @@ fn sidecar_for(input: &Path) -> Option<PathBuf> {
 pub fn run_job(input: PathBuf, cfg: Config, key: String, reuse: bool, cancel: Arc<AtomicBool>, child_pid: Arc<Mutex<Option<u32>>>, tx: Sender<JobUpdate>) -> Result<JobResult, String> {
     let started = Instant::now();
     if !input.is_file() { return Err("找不到输入文件".into()); }
+    log(&tx, format!("任务配置 · 识别模型 {} · 语言 {} · 设备 {} · 识别模式 {} · 翻译模型 {} · 质量模式 {}", cfg.whisper_model, cfg.language, cfg.device, cfg.recognition_mode, cfg.model, cfg.quality_mode));
     let temp_root = app_dir().join("temp");
     if let Ok(items) = fs::read_dir(&temp_root) {
         for item in items.flatten() {
@@ -397,6 +424,7 @@ pub fn run_job(input: PathBuf, cfg: Config, key: String, reuse: bool, cancel: Ar
     let raw_text = String::from_utf8_lossy(&raw).into_owned();
     let cues = parse_srt(&raw_text);
     if cues.is_empty() { return Err("字幕文件为空或格式无效".into()); }
+    log(&tx, format!("字幕解析完成：共 {} 条。", cues.len()));
     // Save ASR output beside the video, backing up an older sidecar.
     if !direct_srt {
         let target = sidecar_for(&input).unwrap_or_else(|| input.parent().unwrap().join(format!("{}.ja.srt", input.file_stem().unwrap().to_string_lossy())));
