@@ -489,6 +489,6 @@ mod tests {
     }
     #[test]
     fn version_and_hashes() {
-        assert_eq!(config::VERSION, "2.0.2"); assert_eq!(core::sha256(b"abc").len(), 64); assert!(updater::human_size(1073741824).contains("GB"));
+        assert_eq!(config::VERSION, "2.0.3"); assert_eq!(core::sha256(b"abc").len(), 64); assert!(updater::human_size(1073741824).contains("GB"));
     }
 }

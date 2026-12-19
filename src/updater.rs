@@ -142,18 +142,32 @@ pub fn install_dependencies<F: FnMut(String,f32)>(cfg: &Config, alias: &str, man
         let d=app_dir().join("downloads");fs::create_dir_all(&d).map_err(|e|e.to_string())?;let archive=d.join("whisper-engine.zip");let size=e["size"].as_u64().unwrap_or(0);let sha=e["sha256"].as_str().unwrap_or("");
         download(&urls(&e["urls"]),&archive,size,sha,cancel,&mut |done,_t,m|progress(format!("Whisper 引擎 · {m}"),0.02+0.60*done as f32/size.max(1) as f32))?;
         progress("解压 Whisper 引擎".into(),0.63);
-        let parent=PathBuf::from(&cfg.engine_dir);let container=parent.parent().ok_or("引擎目录无效")?.to_path_buf();fs::create_dir_all(&container).map_err(|e|e.to_string())?;
-        let stage=container.join(".Faster-Whisper-XXL.installing");let _=fs::remove_dir_all(&stage);fs::create_dir_all(&stage).map_err(|e|e.to_string())?;
-        let list=Command::new("tar.exe").args(["-tf"]).arg(&archive).output().map_err(|e|e.to_string())?;if !list.status.success(){return Err("无法读取 Whisper 压缩包".into());}
+        let parent=PathBuf::from(&cfg.engine_dir);let container=parent.parent().ok_or("引擎目录无效")?.to_path_buf();fs::create_dir_all(&container).map_err(|e|format!("无法创建引擎上级目录：{e}"))?;
+        // Remove a staging directory left by v2.0.1/v2.0.2, then extract
+        // directly into the final folder. This avoids Windows directory renames
+        // (which can fail with os error 5 when a scanner still holds a handle).
+        let legacy_stage=container.join(".Faster-Whisper-XXL.installing");
+        if legacy_stage.exists(){let _=fs::remove_dir_all(&legacy_stage);}
+        let mut list_cmd=Command::new("tar.exe");list_cmd.args(["-tf"]).arg(&archive).creation_flags(0x08000000);
+        let list=list_cmd.output().map_err(|e|format!("无法读取 Whisper 压缩包：{e}"))?;if !list.status.success(){return Err("无法读取 Whisper 压缩包".into());}
         let names=String::from_utf8_lossy(&list.stdout);if names.lines().any(|l| l.starts_with('/')||l.starts_with("\\")||l.split(['/','\\']).any(|x|x=="..")){return Err("压缩包包含不安全路径".into());}
-        let out=Command::new("tar.exe").args(["-xf"]).arg(&archive).arg("-C").arg(&stage).status().map_err(|e|e.to_string())?;if !out.success(){return Err("解压 Whisper 失败".into());}
-        let root=if stage.join("faster-whisper-xxl.exe").is_file(){stage.clone()}else{let found=fs::read_dir(&stage).ok().and_then(|r|r.flatten().map(|e|e.path()).find(|p|p.join("faster-whisper-xxl.exe").is_file())).unwrap_or(stage.clone());found};
-        if !root.join("faster-whisper-xxl.exe").is_file()||!root.join("ffmpeg.exe").is_file()||!root.join("_xxl_data").is_dir(){return Err("Whisper 引擎包不完整".into());}
         if parent.exists(){fs::remove_dir_all(&parent).map_err(|e|format!("无法清理旧引擎目录：{e}"))?;}
-        // Do not pre-create `parent`: on Windows renaming a directory onto an
-        // existing directory fails with os error 5 (access denied).
-        fs::rename(&root,&parent).map_err(|e|format!("无法切换到引擎目录：{e}"))?;
-        if stage.exists(){let _=fs::remove_dir_all(&stage);}
+        fs::create_dir_all(&parent).map_err(|e|format!("无法创建引擎目录：{e}"))?;
+        let mut extract_cmd=Command::new("tar.exe");extract_cmd.args(["-xf"]).arg(&archive).arg("-C").arg(&parent).creation_flags(0x08000000);
+        let out=extract_cmd.status().map_err(|e|format!("无法启动解压：{e}"))?;
+        if !out.success(){
+            let _=fs::remove_dir_all(&parent);
+            return Err("解压 Whisper 失败".into());
+        }
+        // Normalize an archive that has one top-level folder (our OSS build is
+        // already rooted at the EXE, but this keeps third-party mirrors usable).
+        if !parent.join("faster-whisper-xxl.exe").is_file(){
+            if let Some(nested)=fs::read_dir(&parent).ok().and_then(|r|r.flatten().map(|e|e.path()).find(|p|p.is_dir()&&p.join("faster-whisper-xxl.exe").is_file())){
+                if let Ok(entries)=fs::read_dir(&nested){for entry in entries.flatten(){let to=parent.join(entry.file_name());if !to.exists(){fs::rename(entry.path(),to).map_err(|e|format!("无法整理引擎文件：{e}"))?;}}}
+                let _=fs::remove_dir_all(&nested);
+            }
+        }
+        if !parent.join("faster-whisper-xxl.exe").is_file()||!parent.join("ffmpeg.exe").is_file()||!parent.join("_xxl_data").is_dir(){return Err("Whisper 引擎包不完整".into());}
         let _=fs::remove_file(&archive);base_done=size;
     }
     let folder=model_meta["folder"].as_str().unwrap_or("faster-whisper-large-v3");let target=PathBuf::from(&cfg.models_dir).join(folder);fs::create_dir_all(&cfg.models_dir).map_err(|e|e.to_string())?;
