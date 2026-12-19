@@ -284,10 +284,12 @@ fn run_whisper(cfg: &Config, media: &Path, outdir: &Path, total: f64, base: f32,
     fs::create_dir_all(outdir).map_err(|e| e.to_string())?;
     if let Ok(olds) = fs::read_dir(outdir) { for old in olds.flatten() { if old.path().extension().map(|x| x.eq_ignore_ascii_case("srt")).unwrap_or(false) { let _ = fs::remove_file(old.path()); } } }
     let mut args: Vec<String> = vec!["--model".into(), cfg.whisper_model.clone(), "--model_dir".into(), cfg.models_dir.clone(), "--language".into(), cfg.language.clone(), "--device".into(), cfg.device.clone(), "--output_format".into(), "srt".into(), "--output_dir".into(), outdir.to_string_lossy().into(), "--verbose".into(), "True".into(), "--vad_filter".into(), "True".into()];
-    if cfg.recognition_mode == "fast" { args.extend(["--batched".into(), "True".into(), "--batch_size".into(), "4".into()]); }
+    if cfg.recognition_mode == "fast" { args.extend(["--batched".into(), "--batch_size".into(), "4".into()]); }
     args.push(media.to_string_lossy().into());
     stage(tx, if cfg.recognition_mode == "fast" { "加载模型并高速识别…" } else { "加载模型并识别语音…" }, base);
-    let mut child = Command::new(cfg.engine_exe()).current_dir(&cfg.engine_dir).args(&args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(0x08000000).spawn().map_err(|e| format!("无法启动 Whisper：{e}"))?;
+    let logpath = outdir.join("whisper.log");
+    let logfile = fs::File::create(&logpath).map_err(|e| format!("无法创建 Whisper 日志：{e}"))?;
+    let mut child = Command::new(cfg.engine_exe()).current_dir(&cfg.engine_dir).args(&args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::from(logfile)).creation_flags(0x08000000).spawn().map_err(|e| format!("无法启动 Whisper：{e}"))?;
     *child_pid.lock().unwrap() = Some(child.id());
     if let Some(stdout) = child.stdout.take() {
         let reader = BufReader::new(stdout);
@@ -307,7 +309,11 @@ fn run_whisper(cfg: &Config, media: &Path, outdir: &Path, total: f64, base: f32,
     if cancel.load(Ordering::Relaxed) { return Err("已取消".into()); }
     let mut found: Vec<PathBuf> = fs::read_dir(outdir).map_err(|e| e.to_string())?.flatten().map(|e| e.path()).filter(|p| p.extension().map(|x| x.eq_ignore_ascii_case("srt")).unwrap_or(false)).collect();
     found.retain(|p| fs::metadata(p).map(|m| m.len()).unwrap_or(0) > 0);
-    found.into_iter().next().ok_or_else(|| format!("Whisper 未生成字幕（退出码 {}）", status.code().unwrap_or(-1)))
+    found.into_iter().next().ok_or_else(|| {
+        let detail = fs::read_to_string(&logpath).unwrap_or_default();
+        let tail: String = detail.chars().rev().take(400).collect::<String>().chars().rev().collect();
+        format!("Whisper 未生成字幕（退出码 {}）：{}", status.code().unwrap_or(-1), tail.trim())
+    })
 }
 fn transcribe(cfg: &Config, input: &Path, work: &Path, cancel: &AtomicBool, child_pid: &Mutex<Option<u32>>, tx: &Sender<JobUpdate>) -> Result<PathBuf, String> {
     if !cfg.engine_ready() { return Err("Whisper 引擎未安装".into()); }
