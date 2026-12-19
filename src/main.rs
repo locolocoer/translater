@@ -237,15 +237,34 @@ impl Studio {
             });
         });
     }
-    fn model_combo(&mut self, ui: &mut egui::Ui) {
-        let current = self.selected_model().map(|m| m.display()).unwrap_or_else(|| self.draft.whisper_model.clone());
+    /// All 15 models stay visible as chips; there is no hidden dropdown or
+    /// "installed models only" filter. Selecting a missing model is allowed and
+    /// the install dialog then downloads that exact model from OSS.
+    fn model_selector(&mut self, ui: &mut egui::Ui) {
+        let models = updater::catalog();
         let mut chosen: Option<CatalogModel> = None;
-        egui::ComboBox::from_id_salt("model-combo").selected_text(current).width(ui.available_width().min(430.0)).show_ui(ui, |ui| {
-            for m in updater::catalog() {
-                if ui.selectable_label(self.draft.whisper_model == m.alias(), m.display()).clicked() { chosen = Some(m); }
-            }
-        });
-        if let Some(m) = chosen { self.draft.whisper_model = m.alias(); self.draft.language = if m.supports_japanese { "ja".into() } else { "en".into() }; self.save_config(); }
+        for (heading, japanese) in [("日语 / 多语言", true), ("仅英文", false)] {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(heading).size(11.0).color(SUB));
+                for m in models.iter().filter(|m| m.supports_japanese == japanese) {
+                    let alias = m.alias();
+                    let active = self.draft.whisper_model == alias;
+                    let button = egui::Button::new(RichText::new(&alias).size(12.0).color(if active { ACCENT } else { SUB }))
+                        .fill(if active { ACCENT_SOFT } else { Color32::from_rgb(246, 247, 250) })
+                        .stroke(if active { Stroke::new(1.0, ACCENT) } else { Stroke::NONE })
+                        .corner_radius(7).min_size(Vec2::new(44.0, 26.0));
+                    if ui.add(button).on_hover_text(format!("{}  ·  {}", m.id, updater::human_size(m.total_size))).clicked() {
+                        chosen = Some(m.clone());
+                    }
+                }
+            });
+            ui.add_space(2.0);
+        }
+        if let Some(m) = chosen {
+            self.draft.whisper_model = m.alias();
+            self.draft.language = if m.supports_japanese { "ja".into() } else { "en".into() };
+            self.save_config();
+        }
     }
     fn studio_page(&mut self, ui: &mut egui::Ui) {
         ui.label(title("生成字幕"));
@@ -292,7 +311,7 @@ impl Studio {
             });
             ui.add_space(6.0);
             ui.label(label("识别模型"));
-            self.model_combo(ui);
+            self.model_selector(ui);
             if let Some(m) = self.selected_model() { if !m.supports_japanese { ui.label(RichText::new("此模型仅识别英文").size(11.0).color(AMBER)); } }
         });
         ui.add_space(12.0);
@@ -335,11 +354,13 @@ impl Studio {
             ui.set_width(ui.available_width());
             ui.label(RichText::new("Whisper").size(15.0).strong());
             egui::Grid::new("whisper-grid").num_columns(2).spacing([18.0, 10.0]).show(ui, |ui| {
-                ui.label(label("模型")); self.model_combo(ui); ui.end_row();
                 ui.label(label("设备")); egui::ComboBox::from_id_salt("device").selected_text(if self.draft.device == "cuda" { "CUDA" } else { "CPU" }).show_ui(ui, |ui| { ui.selectable_value(&mut self.draft.device, "cuda".into(), "CUDA"); ui.selectable_value(&mut self.draft.device, "cpu".into(), "CPU"); }); ui.end_row();
                 ui.label(label("引擎目录")); ui.add(egui::TextEdit::singleline(&mut self.draft.engine_dir).desired_width(430.0)); ui.end_row();
                 ui.label(label("模型目录")); ui.add(egui::TextEdit::singleline(&mut self.draft.models_dir).desired_width(430.0)); ui.end_row();
             });
+            ui.add_space(4.0);
+            ui.label(label("模型"));
+            self.model_selector(ui);
             ui.add_space(2.0);
             ui.horizontal(|ui| {
                 if ui.add(secondary("恢复默认目录")).clicked() { self.draft.engine_dir = config::default_engine_dir().to_string_lossy().into(); self.draft.models_dir = config::default_models_dir().to_string_lossy().into(); }
@@ -373,9 +394,11 @@ impl Studio {
         }
         if self.show_deps {
             let mut open = true;
-            let alias = self.model_alias();
             egui::Window::new("安装识别组件").open(&mut open).resizable(false).collapsible(false).default_width(520.0).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
-                ui.label(RichText::new(format!("模型 {alias}")).size(15.0).strong());
+                if !self.deps_busy { self.model_selector(ui); ui.add_space(4.0); }
+                let alias = self.model_alias();
+                let size_note = self.selected_model().map(|m| updater::human_size(m.total_size)).unwrap_or_default();
+                ui.label(RichText::new(format!("将安装 {alias}  ·  {size_note}")).size(15.0).strong());
                 ui.label(RichText::new(format!("引擎  {}", self.draft.engine_dir)).size(11.0).color(SUB));
                 ui.label(RichText::new(format!("模型  {}", self.draft.model_dir().to_string_lossy())).size(11.0).color(SUB));
                 ui.add_space(6.0);
@@ -448,6 +471,6 @@ mod tests {
     }
     #[test]
     fn version_and_hashes() {
-        assert_eq!(config::VERSION, "2.0.0"); assert_eq!(core::sha256(b"abc").len(), 64); assert!(updater::human_size(1073741824).contains("GB"));
+        assert_eq!(config::VERSION, "2.0.1"); assert_eq!(core::sha256(b"abc").len(), 64); assert!(updater::human_size(1073741824).contains("GB"));
     }
 }
