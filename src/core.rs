@@ -62,7 +62,14 @@ pub fn render_bilingual(cues: &[Cue], out: &[String]) -> String {
 
 #[derive(Serialize, Deserialize, Default)]
 struct CacheFile { entries: HashMap<String, String> }
-fn cache_key(cfg: &Config, text: &str) -> String { sha256(format!("jpai-rust-1\n{}\n{}\n{}", cfg.model, cfg.endpoint, text).as_bytes()) }
+const TRANSLATION_PROMPT_VERSION: &str = "jpai-rust-2-context-glossary";
+fn normalized_glossary(cfg: &Config) -> String {
+    cfg.glossary.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect::<Vec<_>>().join("\n")
+}
+fn cache_key(cfg: &Config, text: &str, batch_context: &str, pass: &str) -> String {
+    sha256(format!("{}\n{}\n{}\n{}\n{:.2}\n{}\n{}\n{}\n{}\n{}", TRANSLATION_PROMPT_VERSION, cfg.endpoint, cfg.model, cfg.quality_mode,
+        cfg.temperature, cfg.review_model, normalized_glossary(cfg), pass, batch_context, text).as_bytes())
+}
 fn load_cache() -> HashMap<String, String> {
     fs::read(cache_path()).ok().and_then(|b| serde_json::from_slice::<CacheFile>(&b).ok()).map(|c| c.entries).unwrap_or_default()
 }
@@ -75,15 +82,11 @@ fn send(tx: &Sender<JobUpdate>, u: JobUpdate) { let _ = tx.send(u); }
 fn stage(tx: &Sender<JobUpdate>, message: impl Into<String>, progress: f32) { send(tx, JobUpdate { kind: "stage".into(), message: message.into(), progress }); }
 fn log(tx: &Sender<JobUpdate>, message: impl Into<String>) { send(tx, JobUpdate::log(message)); }
 
-fn translate_request(cfg: &Config, key: &str, chunk: &[String]) -> Result<Vec<String>, String> {
-    let user = serde_json::to_string(chunk).map_err(|e| e.to_string())?;
-    let body = serde_json::json!({
-        "model": cfg.model, "temperature": cfg.temperature,
-        "messages": [
-            {"role":"system","content":"You translate subtitles into concise natural Simplified Chinese. The user sends a JSON array of strings. Reply ONLY with a valid JSON array of the same length, one translation per item. Preserve names, tone and meaning. Do not add notes or markdown fences."},
-            {"role":"user","content":user}
-        ]
-    });
+fn request_array(cfg: &Config, key: &str, model: &str, system: &str, user: &str) -> Result<Vec<String>, String> {
+    let mut body = serde_json::json!({"model": model, "messages": [{"role":"system","content":system},{"role":"user","content":user}]});
+    // DeepSeek reasoner models use their own fixed decoding; chat models use a
+    // low temperature for consistent terminology across subtitle batches.
+    if !model.to_ascii_lowercase().contains("reasoner") { body["temperature"] = serde_json::json!(cfg.temperature); }
     let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(120)).build().map_err(|e| e.to_string())?;
     let resp = client.post(&cfg.endpoint).bearer_auth(key).json(&body).send().map_err(|e| format!("DeepSeek 请求失败：{e}"))?;
     let status = resp.status();
@@ -94,67 +97,108 @@ fn translate_request(cfg: &Config, key: &str, chunk: &[String]) -> Result<Vec<St
     let clean = content.trim().trim_start_matches("```json").trim_start_matches("```").trim_end_matches("```").trim();
     let arr: Vec<String> = serde_json::from_str::<Vec<serde_json::Value>>(clean).map_err(|e| format!("DeepSeek 译文数组解析失败：{e}"))?
         .into_iter().map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).collect();
-    if arr.len() != chunk.len() { return Err(format!("DeepSeek 返回 {} 条，应为 {} 条", arr.len(), chunk.len())); }
+    let expected: serde_json::Value = serde_json::from_str(user).map_err(|e| e.to_string())?;
+    let count = expected["lines"].as_array().map(|a| a.len()).unwrap_or(0);
+    if arr.len() != count { return Err(format!("DeepSeek 返回 {} 条，应为 {} 条", arr.len(), count)); }
     Ok(arr)
+}
+
+fn translate_user(cfg: &Config, texts: &[String], before: &[String], after: &[String]) -> Result<String, String> {
+    let glossary = normalized_glossary(cfg);
+    serde_json::to_string_pretty(&serde_json::json!({"glossary": glossary, "context_before": before, "lines": texts, "context_after": after})).map_err(|e| e.to_string())
+}
+const TRANSLATE_SYSTEM: &str = "You are a professional Japanese-to-Simplified-Chinese subtitle translator. The user sends a JSON object: glossary (optional names/honorifics mappings), context_before and context_after (read-only neighboring Japanese lines for understanding), and lines (the target subtitle lines in order). Translate ONLY every string in lines. context_before/context_after must never appear in the output. Reply ONLY with a valid JSON array of strings, exactly one natural concise subtitle translation per target line, same order and count; no notes, no markdown, no romanization. Preserve meaning, tone, register, relationships, humor, profanity and ambiguity; do not sanitize, add plot or weaken the original. Avoid literal Japanese word order in Chinese. Keep character names and honorifics consistent using glossary and surrounding dialogue. If a line is ambiguous, choose the most likely reading from context without adding explanation.";
+const REVIEW_SYSTEM: &str = "You are a senior subtitle translation reviewer. The user sends a JSON object with read-only neighboring Japanese lines, the target Japanese lines, and a draft Chinese translation array. Check every draft against its source and context for mistranslation, omissions, added information, wrong speaker or subject, honorifics, names, tone, unnatural or overly literal Chinese, and terminology consistency. Make only justified edits; when uncertain prefer the faithful draft over inventing details. Preserve every joke, register, profanity or ambiguity; do not sanitize. Return ONLY a JSON array of strings with one final Simplified Chinese subtitle per target line, same order and count, no notes or markdown.";
+fn review_user(cfg: &Config, texts: &[String], before: &[String], after: &[String], draft: &[String]) -> Result<String, String> {
+    let glossary = normalized_glossary(cfg);
+    serde_json::to_string_pretty(&serde_json::json!({"glossary": glossary, "context_before": before, "context_after": after, "lines": texts, "draft": draft})).map_err(|e| e.to_string())
+}
+
+/// Translate one fixed-size batch. Context is read-only; if a structured batch
+/// response fails, retry each target with the other target lines as context.
+fn translate_batch(cfg: &Config, key: &str, texts: &[String], before: &[String], after: &[String]) -> Result<Vec<String>, String> {
+    let user = translate_user(cfg, texts, before, after)?;
+    let mut last_err = String::new();
+    for attempt in 0..3 {
+        match request_array(cfg, key, &cfg.model, TRANSLATE_SYSTEM, &user) {
+            Ok(v) => return Ok(v),
+            Err(e) => { last_err = e; if attempt < 2 { std::thread::sleep(Duration::from_millis(700 * (attempt as u64 + 1))); } }
+        }
+    }
+    if texts.len() > 1 {
+        let mut singles = Vec::new();
+        for i in 0..texts.len() {
+            let mut ctx_before = before.to_vec(); ctx_before.extend(texts[..i].iter().cloned());
+            let mut ctx_after = texts[i + 1..].to_vec(); ctx_after.extend(after.iter().cloned());
+            let u = translate_user(cfg, std::slice::from_ref(&texts[i]), &ctx_before, &ctx_after)?;
+            let mut one = request_array(cfg, key, &cfg.model, TRANSLATE_SYSTEM, &u)?;
+            if one.len() != 1 { return Err(last_err); }
+            singles.extend(one.drain(..));
+        }
+        return Ok(singles);
+    }
+    Err(last_err)
+}
+fn review_batch(cfg: &Config, key: &str, texts: &[String], before: &[String], after: &[String], draft: &[String]) -> Result<Vec<String>, String> {
+    let user = review_user(cfg, texts, before, after, draft)?;
+    request_array(cfg, key, &cfg.review_model, REVIEW_SYSTEM, &user)
 }
 
 fn translate(cues: &[Cue], cfg: &Config, key: &str, cancel: &AtomicBool, tx: &Sender<JobUpdate>) -> Result<(Vec<String>, usize, usize), String> {
     let mut cache = load_cache();
-    let mut out: Vec<Option<String>> = vec![None; cues.len()];
+    let mut out: Vec<String> = vec![String::new(); cues.len()];
     let mut api_lines = 0usize;
     let mut hits = 0usize;
-    let mut todo: Vec<(usize, String, String)> = Vec::new();
-    for (i, c) in cues.iter().enumerate() {
-        let src = cue_source(c);
-        let k = cache_key(cfg, &src);
-        if let Some(v) = cache.get(&k) { out[i] = Some(v.clone()); hits += 1; } else { todo.push((i, src, k)); }
-    }
     let chunk_size = cfg.chunk_size.clamp(1, 24);
-    let total = todo.len();
-    let mut pos = 0usize;
-    while pos < total {
+    let total = cues.len();
+    let sources: Vec<String> = cues.iter().map(cue_source).collect();
+    let mut start = 0usize;
+    while start < total {
         if cancel.load(Ordering::Relaxed) { return Err("已取消".into()); }
-        let end = (pos + chunk_size).min(total);
-        let part = &todo[pos..end];
-        let texts: Vec<String> = part.iter().map(|(_, s, _)| s.clone()).collect();
-        let mut last_err = String::new();
-        let mut translated: Option<Vec<String>> = None;
-        for attempt in 0..3 {
-            if cancel.load(Ordering::Relaxed) { return Err("已取消".into()); }
-            match translate_request(cfg, key, &texts) {
-                Ok(v) => { translated = Some(v); break; }
-                Err(e) => { last_err = e; if attempt < 2 { std::thread::sleep(Duration::from_millis(900 * (attempt as u64 + 1))); } }
-            }
+        let end = (start + chunk_size).min(total);
+        let texts = sources[start..end].to_vec();
+        // Four preceding and three following subtitle lines are supplied as
+        // read-only context. Chunk boundaries are fixed so caching is stable.
+        let before = sources[start.saturating_sub(4)..start].to_vec();
+        let after = sources[end..(end + 3).min(total)].to_vec();
+        let batch_context = serde_json::to_string(&(&before, &texts, &after)).unwrap_or_default();
+        let keys: Vec<String> = texts.iter().map(|t| cache_key(cfg, t, &batch_context, "final")).collect();
+        if keys.iter().all(|k| cache.contains_key(k)) {
+            for (offset, k) in keys.iter().enumerate() { out[start + offset] = cache.get(k).cloned().unwrap_or_default(); hits += 1; }
+            start = end;
+            continue;
         }
-        let vals = match translated {
-            Some(v) => v,
-            None if texts.len() > 1 => {
-                // If a batch response is malformed, fall back to individual lines.
-                let mut singles = Vec::new();
-                for t in &texts {
-                    if cancel.load(Ordering::Relaxed) { return Err("已取消".into()); }
-                    let v = translate_request(cfg, key, &[t.clone()]).map_err(|_| last_err.clone())?;
-                    singles.push(v.into_iter().next().unwrap_or_default());
+        let draft = translate_batch(cfg, key, &texts, &before, &after)?;
+        api_lines += texts.len();
+        let final_texts = if cfg.quality_mode == "precise" {
+            stage(tx, format!("审校 {end} / {total}"), 0.42 + 0.53 * (end as f32 / total.max(1) as f32));
+            match review_batch(cfg, key, &texts, &before, &after, &draft) {
+                Ok(reviewed) => { api_lines += texts.len(); reviewed }
+                Err(_) => {
+                    // A reasoner model may be unavailable on a compatible endpoint.
+                    // Retry once with the normal chat model, otherwise keep drafts.
+                    match review_batch(&Config { review_model: cfg.model.clone(), ..cfg.clone() }, key, &texts, &before, &after, &draft) {
+                        Ok(reviewed) => { api_lines += texts.len(); reviewed }
+                        Err(_) => draft.clone(),
+                    }
                 }
-                singles
             }
-            None => return Err(last_err),
-        };
-        for ((idx, src, k), translated) in part.iter().zip(vals) {
+        } else { draft };
+        for (offset, k) in keys.iter().enumerate() {
+            let translated = final_texts[offset].replace('\n', " ").trim().to_string();
             cache.insert(k.clone(), translated.clone());
-            out[*idx] = Some(translated);
-            api_lines += 1; let _ = src;
+            out[start + offset] = translated;
         }
         save_cache(&cache);
-        pos = end;
-        stage(tx, format!("翻译 {pos} / {total}"), 0.42 + 0.53 * (pos as f32 / total.max(1) as f32));
+        start = end;
+        stage(tx, format!("翻译 {start} / {total}"), 0.42 + 0.53 * (start as f32 / total.max(1) as f32));
     }
-    if total == 0 { stage(tx, "已命中本地缓存", 0.95); }
-    Ok((out.into_iter().map(|v| v.unwrap_or_default()).collect(), api_lines, hits))
+    if hits == total && total > 0 { stage(tx, "已命中本地缓存", 0.95); }
+    Ok((out, api_lines, hits))
 }
 
 fn kill_tree(pid: u32) {
-    let _ = Command::new("taskkill.exe").args(["/PID", &pid.to_string(), "/T", "/F"]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    let _ = Command::new("taskkill.exe").args(["/PID", &pid.to_string(), "/T", "/F"]).creation_flags(0x08000000).stdout(Stdio::null()).stderr(Stdio::null()).status();
 }
 
 fn extract_audio(cfg: &Config, input: &Path, work: &Path, cancel: &AtomicBool, child_pid: &Mutex<Option<u32>>) -> Result<PathBuf, String> {
@@ -268,4 +312,25 @@ pub fn run_job(input: PathBuf, cfg: Config, key: String, reuse: bool, cancel: Ar
 fn chrono_stamp() -> String {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
     format!("{secs}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cache_policy_changes_invalidate_translation() {
+        let base = Config::default();
+        let k = cache_key(&base, "こんにちは", "ctx", "final");
+        let mut c = base.clone(); c.glossary = "先輩=前辈".into(); assert_ne!(k, cache_key(&c, "こんにちは", "ctx", "final"));
+        let mut c = base.clone(); c.quality_mode = "precise".into(); assert_ne!(k, cache_key(&c, "こんにちは", "ctx", "final"));
+        let mut c = base.clone(); c.temperature = 0.3; assert_ne!(k, cache_key(&c, "こんにちは", "ctx", "final"));
+        assert_eq!(normalized_glossary(&Config { glossary: "# 注释\n\n 先輩 = 前辈 \n美咲=美咲".into(), ..base }), "先輩 = 前辈\n美咲=美咲");
+    }
+    #[test]
+    fn translation_payload_has_readonly_context_and_targets() {
+        let c = Config::default();
+        let u = translate_user(&c, &["B".into()], &["A".into()], &["C".into()]).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&u).unwrap();
+        assert_eq!(v["lines"][0], "B"); assert_eq!(v["context_before"][0], "A"); assert_eq!(v["context_after"][0], "C");
+    }
 }

@@ -47,17 +47,23 @@ pub struct Config {
     pub engine_dir: String,
     pub models_dir: String,
     pub auto_check_updates: bool,
+    pub quality_mode: String,
+    pub review_model: String,
+    pub glossary: String,
 }
 impl Default for Config {
     fn default() -> Self {
         Self {
             model: "deepseek-chat".into(),
             endpoint: "https://api.deepseek.com/v1/chat/completions".into(),
-            format: "both".into(), chunk_size: 8, temperature: 0.2,
+            format: "both".into(), chunk_size: 8, temperature: 0.05,
             whisper_model: "large-v3".into(), language: "ja".into(), device: "cuda".into(),
             engine_dir: default_engine_dir().to_string_lossy().into(),
             models_dir: default_models_dir().to_string_lossy().into(),
             auto_check_updates: true,
+            quality_mode: "standard".into(),
+            review_model: "deepseek-reasoner".into(),
+            glossary: String::new(),
         }
     }
 }
@@ -79,6 +85,12 @@ impl Config {
         };
         if c.engine_dir.trim().is_empty() { c.engine_dir = default_engine_dir().to_string_lossy().into(); }
         if c.models_dir.trim().is_empty() { c.models_dir = default_models_dir().to_string_lossy().into(); }
+        // Earlier versions shipped temperature 0.2. Subtitle translation is
+        // more consistent at a low fixed temperature; existing configs migrate
+        // on load. The new prompt strategy also invalidates old cache entries.
+        if c.temperature > 0.1 { c.temperature = 0.05; }
+        if c.quality_mode != "precise" { c.quality_mode = "standard".into(); }
+        if c.review_model.trim().is_empty() { c.review_model = "deepseek-reasoner".into(); }
         c
     }
     pub fn save(&self) -> Result<(), String> {

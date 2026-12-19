@@ -7,6 +7,7 @@ use config::{Config, VERSION};
 use core::{JobResult, JobUpdate};
 use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, FontId, RichText, Stroke, Vec2};
 use std::path::{Path, PathBuf};
+use std::os::windows::process::CommandExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -143,7 +144,8 @@ impl Studio {
         let tx = self.tx.clone(); let ctx = self.ctx.clone().unwrap();
         thread::spawn(move || {
             let script = "Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.OpenFileDialog; $d.Filter='视频或字幕|*.mp4;*.mkv;*.mov;*.avi;*.wmv;*.ts;*.m2ts;*.webm;*.srt|所有文件|*.*'; if($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK){[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); [Console]::Out.Write($d.FileName)}";
-            let out = std::process::Command::new("powershell.exe").args(["-NoProfile", "-STA", "-Command", script]).stderr(std::process::Stdio::null()).output();
+            let out = std::process::Command::new("powershell.exe").args(["-NoProfile", "-STA", "-Command", script])
+                .creation_flags(0x08000000).stderr(std::process::Stdio::null()).output();
             if let Ok(o) = out { let s = String::from_utf8_lossy(&o.stdout).trim().trim_matches('\u{feff}').to_string(); if !s.is_empty() { let _ = tx.send(Bg::FilePicked(PathBuf::from(s))); } }
             ctx.request_repaint();
         });
@@ -166,7 +168,7 @@ impl Studio {
     }
     fn cancel_job(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
-        if let Some(pid) = *self.child_pid.lock().unwrap() { let _ = std::process::Command::new("taskkill.exe").args(["/PID", &pid.to_string(), "/T", "/F"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status(); }
+        if let Some(pid) = *self.child_pid.lock().unwrap() { let _ = std::process::Command::new("taskkill.exe").args(["/PID", &pid.to_string(), "/T", "/F"]).creation_flags(0x08000000).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status(); }
         self.status = "正在取消…".into();
     }
     fn handle_bg(&mut self, ctx: &egui::Context) {
@@ -215,7 +217,7 @@ impl Studio {
         egui::Panel::left("sidebar").exact_size(168.0).frame(egui::Frame::new().fill(Color32::from_rgb(251, 251, 253)).inner_margin(egui::Margin::symmetric(14, 18))).show(root, |ui| {
             ui.horizontal(|ui| {
                 egui::Frame::new().fill(ACCENT).corner_radius(10).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| { ui.label(RichText::new("译").size(18.0).strong().color(Color32::WHITE)); });
-                ui.vertical(|ui| { ui.label(RichText::new("JpAi").size(17.0).strong()); ui.label(RichText::new("字幕工坊").size(11.0).color(SUB)); });
+            ui.vertical(|ui| { ui.label(RichText::new("JpAi").size(17.0).strong()); ui.label(RichText::new("字幕工坊").size(11.0).color(SUB)); });
             });
             ui.add_space(26.0);
             for (page, text) in [(Page::Studio, "生成字幕"), (Page::Settings, "设置")] {
@@ -231,6 +233,10 @@ impl Studio {
                 });
                 ui.label(RichText::new(&self.update_note).size(11.0).color(ACCENT));
                 ui.add_space(8.0);
+                let (ready, text) = if self.draft.engine_ready() && self.draft.model_ready() { (GREEN, "识别环境已就绪") } else { (AMBER, "识别环境未就绪") };
+                ui.label(RichText::new(format!("●  {text}")).size(11.0).color(ready));
+                ui.add_space(4.0);
+                ui.label(RichText::new("15 个模型可选").size(11.0).color(SUB));
                 if let Some(o) = &self.offer {
                     if ui.add(egui::Button::new(RichText::new(format!("更新 v{}", o.version)).size(12.0).color(GREEN)).fill(GREEN_SOFT).stroke(Stroke::NONE).corner_radius(7)).clicked() { self.show_update = true; }
                 }
@@ -267,8 +273,16 @@ impl Studio {
         }
     }
     fn studio_page(&mut self, ui: &mut egui::Ui) {
-        ui.label(title("生成字幕"));
-        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| { ui.label(title("生成字幕")); ui.label(RichText::new("本机语音识别  ·  DeepSeek 中文翻译  ·  离线字幕导出").size(12.0).color(SUB)); });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let key_ok = !self.api_key.trim().is_empty();
+                ui.label(RichText::new(if key_ok { "● DeepSeek 已配置" } else { "● DeepSeek 未配置" }).size(11.0).color(if key_ok { GREEN } else { RED }));
+                ui.add_space(6.0);
+                ui.label(RichText::new(if self.draft.engine_ready() && self.draft.model_ready() { "● Whisper 已就绪" } else { "● Whisper 未就绪" }).size(11.0).color(if self.draft.engine_ready() && self.draft.model_ready() { GREEN } else { AMBER }));
+            });
+        });
+        ui.add_space(12.0);
         if self.needs_deps() {
             let (missing_engine, missing_model) = (!self.draft.engine_ready(), !self.draft.model_ready());
             let msg = match (missing_engine, missing_model) { (true, true) => "缺少 Whisper 和识别模型", (true, false) => "缺少 Whisper", _ => "缺少识别模型" };
@@ -279,7 +293,7 @@ impl Studio {
         }
         card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(label("视频"));
+            ui.horizontal(|ui| { ui.label(RichText::new("01").size(11.0).strong().color(ACCENT)); ui.label(RichText::new("选择视频").size(15.0).strong()); });
             ui.add_space(2.0);
             if let Some(p) = &self.input {
                 ui.horizontal(|ui| {
@@ -295,7 +309,7 @@ impl Studio {
                 }
             } else {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("选择日语视频或字幕").size(14.0).color(SUB));
+                    ui.vertical(|ui| { ui.label(RichText::new("选择日语视频或字幕").size(14.0).color(SUB)); ui.label(RichText::new("MP4 · MKV · MOV · TS · SRT").size(10.0).color(SUB)); });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { if ui.add(primary("浏览")).clicked() { self.pick_video(); } });
                 });
             }
@@ -303,7 +317,9 @@ impl Studio {
         ui.add_space(10.0);
         card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(label("输出"));
+            ui.horizontal(|ui| { ui.label(RichText::new("02").size(11.0).strong().color(ACCENT)); ui.label(RichText::new("输出与识别").size(15.0).strong()); });
+            ui.add_space(2.0);
+            ui.label(label("输出格式"));
             ui.horizontal(|ui| {
                 for (v, t) in [("zh", "中文"), ("bilingual", "双语"), ("both", "两者")] {
                     if ui.selectable_value(&mut self.draft.format, v.to_string(), t).changed() { self.save_config(); }
@@ -312,14 +328,17 @@ impl Studio {
             ui.add_space(6.0);
             ui.label(label("识别模型"));
             self.model_selector(ui);
-            if let Some(m) = self.selected_model() { if !m.supports_japanese { ui.label(RichText::new("此模型仅识别英文").size(11.0).color(AMBER)); } }
+            if let Some(m) = self.selected_model() {
+                let status = if self.draft.model_ready() { RichText::new("已安装").color(GREEN) } else { RichText::new("尚未下载，点击“安装”获取").color(AMBER) };
+                ui.horizontal(|ui| { ui.label(RichText::new(format!("{}  ·  {}  ·  {}", m.id, if m.supports_japanese { "多语言" } else { "仅英文" }, updater::human_size(m.total_size))).size(11.0).color(SUB)); ui.label(status.size(11.0)); });
+            }
         });
         ui.add_space(12.0);
         if self.running {
             ui.add(egui::ProgressBar::new(self.progress.clamp(0.0, 1.0)).desired_width(ui.available_width()).fill(ACCENT).text(format!("{}   {}%", self.status, (self.progress * 100.0) as u32)));
             ui.add_space(4.0);
             if ui.add(secondary("取消")).clicked() { self.cancel_job(); }
-        } else if ui.add(primary(if self.result.is_some() { "重新生成" } else { "开始生成" })).clicked() { self.start_job(); }
+        } else if ui.add(primary(if self.result.is_some() { "重新生成字幕" } else { "开始生成字幕" })).clicked() { self.start_job(); }
         if let Some(err) = &self.error { ui.add_space(6.0); ui.label(RichText::new(err).size(13.0).color(RED)); }
         if let Some(r) = &self.result {
             ui.add_space(10.0);
@@ -347,7 +366,16 @@ impl Studio {
                 ui.label(label("模型")); ui.add(egui::TextEdit::singleline(&mut self.draft.model).desired_width(430.0)); ui.end_row();
                 ui.label(label("接口")); ui.add(egui::TextEdit::singleline(&mut self.draft.endpoint).desired_width(430.0)); ui.end_row();
                 ui.label(label("每批条数")); ui.add(egui::DragValue::new(&mut self.draft.chunk_size).range(1..=24)); ui.end_row();
+                ui.label(label("翻译质量")); egui::ComboBox::from_id_salt("quality").selected_text(if self.draft.quality_mode == "precise" { "精细 · 初译 + 审校" } else { "标准 · 上下文 + 术语表" }).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.draft.quality_mode, "standard".into(), "标准 · 上下文 + 术语表");
+                    ui.selectable_value(&mut self.draft.quality_mode, "precise".into(), "精细 · 初译 + 审校");
+                }); ui.end_row();
+                ui.label(label("审校模型")); ui.add(egui::TextEdit::singleline(&mut self.draft.review_model).desired_width(430.0)); ui.end_row();
             });
+            ui.add_space(4.0);
+            ui.label(label("术语表  ·  每行一个：原文=译文"));
+            ui.add(egui::TextEdit::multiline(&mut self.draft.glossary).desired_rows(4).desired_width(f32::INFINITY).hint_text("美咲=美咲\nお兄ちゃん=哥哥"));
+            ui.label(RichText::new("默认前后各取相邻字幕作上下文，温度 0.05；精细模式只对风险句建议修改，不增加剧情。").size(11.0).color(SUB));
         });
         ui.add_space(10.0);
         card_frame().show(ui, |ui| {
@@ -489,6 +517,6 @@ mod tests {
     }
     #[test]
     fn version_and_hashes() {
-        assert_eq!(config::VERSION, "2.0.3"); assert_eq!(core::sha256(b"abc").len(), 64); assert!(updater::human_size(1073741824).contains("GB"));
+        assert_eq!(config::VERSION, "2.1.0"); assert_eq!(core::sha256(b"abc").len(), 64); assert!(updater::human_size(1073741824).contains("GB"));
     }
 }
