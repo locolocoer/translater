@@ -1,0 +1,144 @@
+name: Release & Auto Update
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-build.txt
+
+      - name: Install build dependencies
+        run: python -m pip install -r requirements-build.txt
+
+      - name: Verify tag matches APP_VERSION
+        run: python tools/check_version.py --tag "${{ github.ref_name }}"
+
+      - name: Unit tests
+        run: python -m unittest discover -s tests -t . -v
+
+      - name: Build Windows GUI
+        shell: pwsh
+        run: |
+          python -m PyInstaller --noconfirm --clean --onefile --windowed `
+            --name "JpAi字幕工坊" `
+            --icon "dist/SubtitleTranslate - JpAi.ico" `
+            --add-data "dist/SubtitleTranslate - JpAi.ico;." `
+            --runtime-tmpdir "runtime" `
+            --collect-all customtkinter `
+            --distpath build/gui-dist --workpath build/pyinstaller `
+            src/jpai_gui.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:JPAI_RELEASE_VERSION = (& python tools/check_version.py).Trim()
+          python tools/make_release_manifest.py `
+            --version $env:JPAI_RELEASE_VERSION `
+            --exe "build/gui-dist/JpAi字幕工坊.exe" `
+            --output-dir release-files `
+            --tag "${{ github.ref_name }}" `
+            --notes-output release-files/release-notes.md
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem release-files | Select-Object Name,Length
+
+      - name: Upload release files
+        uses: actions/upload-artifact@v4
+        with:
+          name: jpai-release-${{ github.ref_name }}
+          path: release-files/*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      OSS_BUCKET: ${{ vars.OSS_BUCKET || 'fryappstore' }}
+      OSS_ENDPOINT: ${{ vars.OSS_ENDPOINT || 'oss-cn-beijing.aliyuncs.com' }}
+      OSS_READY: ${{ secrets.OSS_ACCESS_KEY_ID != '' && secrets.OSS_ACCESS_KEY_SECRET != '' }}
+    steps:
+      - name: Download release files
+        uses: actions/download-artifact@v4
+        with:
+          name: jpai-release-${{ github.ref_name }}
+          path: release-files
+
+      - name: Verify packaged manifest and EXE checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          test -s "release-files/latest.json"
+          test -s "release-files/JpAi-Studio-v${VERSION}.exe"
+          python3 - "$VERSION" <<'PY'
+          import hashlib, json, pathlib, sys
+          m=json.loads(pathlib.Path('release-files/latest.json').read_text(encoding='utf-8'))
+          p=pathlib.Path('release-files')/m['asset']['name']
+          assert m['version']==sys.argv[1]
+          assert p.stat().st_size==m['asset']['size']
+          assert hashlib.sha256(p.read_bytes()).hexdigest()==m['asset']['sha256']
+          print('manifest + EXE verified:',m['version'],m['asset']['size'],m['asset']['sha256'])
+          PY
+
+      - name: Prepare ossutil
+        if: env.OSS_READY == 'true'
+        run: |
+          curl -fsSL --retry 3 https://gosspublic.alicdn.com/ossutil/1.7.18/ossutil64 -o "$RUNNER_TEMP/ossutil"
+          chmod +x "$RUNNER_TEMP/ossutil"
+
+      - name: Upload EXE and latest.json to Aliyun OSS
+        if: env.OSS_READY == 'true'
+        continue-on-error: true
+        env:
+          OSS_ACCESS_KEY_ID: ${{ secrets.OSS_ACCESS_KEY_ID }}
+          OSS_ACCESS_KEY_SECRET: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          "$RUNNER_TEMP/ossutil" config -e "$OSS_ENDPOINT" -i "$OSS_ACCESS_KEY_ID" -k "$OSS_ACCESS_KEY_SECRET" >/dev/null
+          "$RUNNER_TEMP/ossutil" cp -f "release-files/JpAi-Studio-v${VERSION}.exe" "oss://${OSS_BUCKET}/jpai/releases/v${VERSION}/JpAi-Studio-v${VERSION}.exe" --acl public-read
+          "$RUNNER_TEMP/ossutil" cp -f release-files/latest.json "oss://${OSS_BUCKET}/jpai/latest.json" --acl public-read
+          echo "OSS update source: https://${OSS_BUCKET}.${OSS_ENDPOINT}/jpai/latest.json"
+
+      - name: Fetch dependency manifest for GitHub fallback
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          URL="https://${OSS_BUCKET}.${OSS_ENDPOINT}/jpai/deps/dependencies.json"
+          curl -fsSL --retry 2 "$URL" -o release-files/dependencies.json
+          python3 -c "import json;d=json.load(open('release-files/dependencies.json'));assert d['schema']==1 and d['engine']['sha256'] and d['model']['files'];print('deps manifest mirrored for GitHub fallback')"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          body_path: release-files/release-notes.md
+          files: |
+            release-files/latest.json
+            release-files/JpAi-Studio-${{ github.ref_name }}.exe
+            release-files/dependencies.json
+          fail_on_unmatched_files: false
+
+      - name: Verify public OSS update feed
+        if: env.OSS_READY == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          curl -fsSL --retry 5 --retry-delay 2 "https://${OSS_BUCKET}.${OSS_ENDPOINT}/jpai/latest.json" -o "$RUNNER_TEMP/latest-public.json"
+          python3 - "$RUNNER_TEMP/latest-public.json" "$VERSION" <<'PY'
+          import json,sys
+          m=json.load(open(sys.argv[1],encoding='utf-8'))
+          assert m['version']==sys.argv[2], (m['version'],sys.argv[2])
+          print('Public OSS update manifest verified:',m['version'])
+          PY
+          curl -fsSI "https://${OSS_BUCKET}.${OSS_ENDPOINT}/jpai/releases/v${VERSION}/JpAi-Studio-v${VERSION}.exe" | grep -qi '^HTTP/[0-9.]* 200'

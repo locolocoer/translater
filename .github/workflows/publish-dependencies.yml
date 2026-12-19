@@ -1,0 +1,194 @@
+name: Publish Whisper & Model Assets
+
+# Run manually from GitHub → Actions when you want to (re)publish the immutable
+# engine + model bundle. The lightweight application release does NOT download
+# these gigabytes on every tag.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jpai-publish-dependencies
+  cancel-in-progress: false
+
+env:
+  OSS_BUCKET: ${{ vars.OSS_BUCKET || 'fryappstore' }}
+  OSS_ENDPOINT: ${{ vars.OSS_ENDPOINT || 'oss-cn-beijing.aliyuncs.com' }}
+
+jobs:
+  engine:
+    name: Build & upload Faster-Whisper-XXL
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Require OSS credentials
+        env:
+          OSS_ACCESS_KEY_ID: ${{ secrets.OSS_ACCESS_KEY_ID }}
+          OSS_ACCESS_KEY_SECRET: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
+        run: |
+          set -euo pipefail
+          if [ -z "$OSS_ACCESS_KEY_ID" ] || [ -z "$OSS_ACCESS_KEY_SECRET" ]; then
+            echo "::error::Missing repository secrets OSS_ACCESS_KEY_ID / OSS_ACCESS_KEY_SECRET. Add them in Settings → Secrets and variables → Actions."
+            exit 1
+          fi
+
+      - name: Install 7-Zip
+        run: sudo apt-get update && sudo apt-get install -y p7zip-full
+
+      - name: Download pinned upstream release and build OSS ZIP
+        timeout-minutes: 70
+        run: python3 tools/prepare_engine_asset.py --work-dir "$RUNNER_TEMP/engine-work" --out-dir dist-deps
+
+      - name: Upload engine metadata for manifest job
+        uses: actions/upload-artifact@v4
+        with:
+          name: engine-meta
+          path: dist-deps/engine-artifact.json
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Install ossutil
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://gosspublic.alicdn.com/ossutil/1.7.18/ossutil64 -o "$RUNNER_TEMP/ossutil"
+          chmod +x "$RUNNER_TEMP/ossutil"
+
+      - name: Upload engine ZIP to OSS
+        env:
+          OSS_ACCESS_KEY_ID: ${{ secrets.OSS_ACCESS_KEY_ID }}
+          OSS_ACCESS_KEY_SECRET: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
+        run: |
+          set -euo pipefail
+          ASSET=$(python3 -c "import json;print(json.load(open('assets/engine.lock.json'))['output'])")
+          "$RUNNER_TEMP/ossutil" config -e "$OSS_ENDPOINT" -i "$OSS_ACCESS_KEY_ID" -k "$OSS_ACCESS_KEY_SECRET" >/dev/null
+          "$RUNNER_TEMP/ossutil" cp -f "dist-deps/$ASSET" "oss://${OSS_BUCKET}/jpai/deps/$ASSET" --acl public-read
+          URL="https://${OSS_BUCKET}.${OSS_ENDPOINT}/jpai/deps/$ASSET"
+          CODE=$(curl -sIL --retry 5 --retry-delay 2 -o /dev/null -w '%{http_code}' "$URL")
+          test "$CODE" = "200"
+          echo "Public engine archive verified: $URL"
+
+  model:
+    name: Download & upload faster-whisper-large-v3 (MIT)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Require OSS credentials
+        env:
+          OSS_ACCESS_KEY_ID: ${{ secrets.OSS_ACCESS_KEY_ID }}
+          OSS_ACCESS_KEY_SECRET: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
+        run: |
+          set -euo pipefail
+          if [ -z "$OSS_ACCESS_KEY_ID" ] || [ -z "$OSS_ACCESS_KEY_SECRET" ]; then
+            echo "::error::Missing repository secrets OSS_ACCESS_KEY_ID / OSS_ACCESS_KEY_SECRET. Add them in Settings → Secrets and variables → Actions."
+            exit 1
+          fi
+
+      - name: Download pinned Hugging Face revision with SHA-256 verification
+        timeout-minutes: 60
+        run: python3 tools/prepare_model_asset.py --out-dir "$RUNNER_TEMP/model" --meta dist-deps/model-artifact.json
+
+      - name: Upload model metadata for manifest job
+        uses: actions/upload-artifact@v4
+        with:
+          name: model-meta
+          path: dist-deps/model-artifact.json
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Install ossutil
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://gosspublic.alicdn.com/ossutil/1.7.18/ossutil64 -o "$RUNNER_TEMP/ossutil"
+          chmod +x "$RUNNER_TEMP/ossutil"
+
+      - name: Upload model files to OSS
+        env:
+          OSS_ACCESS_KEY_ID: ${{ secrets.OSS_ACCESS_KEY_ID }}
+          OSS_ACCESS_KEY_SECRET: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
+        run: |
+          set -euo pipefail
+          REV=$(python3 -c "import json;print(json.load(open('assets/model.lock.json'))['revision'])")
+          "$RUNNER_TEMP/ossutil" config -e "$OSS_ENDPOINT" -i "$OSS_ACCESS_KEY_ID" -k "$OSS_ACCESS_KEY_SECRET" >/dev/null
+          for file in "$RUNNER_TEMP/model"/*; do
+            name=$(basename "$file")
+            echo "Uploading model/$name ..."
+            "$RUNNER_TEMP/ossutil" cp -f "$file" "oss://${OSS_BUCKET}/jpai/deps/faster-whisper-large-v3/$REV/$name" --acl public-read
+          done
+          URL="https://${OSS_BUCKET}.${OSS_ENDPOINT}/jpai/deps/faster-whisper-large-v3/$REV/model.bin"
+          CODE=$(curl -sIL --retry 5 --retry-delay 2 -o /dev/null -w '%{http_code}' "$URL")
+          test "$CODE" = "200"
+          echo "Public model.bin verified: $URL"
+
+  manifest:
+    name: Publish checksummed dependency manifest
+    needs: [engine, model]
+    if: ${{ !cancelled() && needs.engine.result == 'success' && needs.model.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download build metadata
+        uses: actions/download-artifact@v4
+        with:
+          pattern: "*-meta"
+          path: dist-deps
+          merge-multiple: true
+
+      - name: Build dependencies.json
+        run: |
+          set -euo pipefail
+          python3 tools/make_dependency_manifest.py \
+            --engine-meta dist-deps/engine-artifact.json \
+            --model-meta dist-deps/model-artifact.json \
+            --oss-base "https://${OSS_BUCKET}.${OSS_ENDPOINT}/jpai" \
+            --output dist-deps/dependencies.json
+
+      - name: Upload manifest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: jpai-dependencies-manifest
+          path: dist-deps/dependencies.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Install ossutil
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://gosspublic.alicdn.com/ossutil/1.7.18/ossutil64 -o "$RUNNER_TEMP/ossutil"
+          chmod +x "$RUNNER_TEMP/ossutil"
+
+      - name: Publish manifest to OSS
+        env:
+          OSS_ACCESS_KEY_ID: ${{ secrets.OSS_ACCESS_KEY_ID }}
+          OSS_ACCESS_KEY_SECRET: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/ossutil" config -e "$OSS_ENDPOINT" -i "$OSS_ACCESS_KEY_ID" -k "$OSS_ACCESS_KEY_SECRET" >/dev/null
+          "$RUNNER_TEMP/ossutil" cp -f dist-deps/dependencies.json "oss://${OSS_BUCKET}/jpai/deps/dependencies.json" --acl public-read
+          URL="https://${OSS_BUCKET}.${OSS_ENDPOINT}/jpai/deps/dependencies.json"
+          curl -fsSL --retry 5 --retry-delay 2 "$URL" -o "$RUNNER_TEMP/dependencies-public.json"
+          python3 - "$RUNNER_TEMP/dependencies-public.json" <<'PY'
+          import json,sys
+          d=json.load(open(sys.argv[1],encoding='utf-8'))
+          assert d['schema']==1 and d['engine']['sha256'] and len(d['model']['files'])>=5
+          print('Public dependency manifest verified:',d['engine']['release'],d['model']['id'],d['model']['revision'])
+          PY

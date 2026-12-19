@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.log
+.pytest_cache/
+.venv/
+venv/
+
+# Local build output
+build/
+release-files/
+dist-deps/
+*.spec
+
+# Runtime data next to the EXE: encrypted key, cache, logs and downloaded models
+data/
+engines/
+models/
+runtime/
+worker-temp/
+release/
+
+# Subtitles are often private: never commit generated or test media
+output/
+gui-probe/
+*.srt
+*.wav
+*.mp4
+*.mkv
+*.part
+.jpai-validation/

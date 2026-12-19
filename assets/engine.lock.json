@@ -1,0 +1,14 @@
+{
+  "id": "faster-whisper-xxl",
+  "release": "r245.4",
+  "project": "Purfview/whisper-standalone-win",
+  "asset_name": "Faster-Whisper-XXL_r245.4_windows.7z",
+  "upstream_url": "https://github.com/Purfview/whisper-standalone-win/releases/download/Faster-Whisper-XXL/Faster-Whisper-XXL_r245.4_windows.7z",
+  "upstream_size": 1424256246,
+  "required": [
+    "faster-whisper-xxl.exe",
+    "ffmpeg.exe",
+    "_xxl_data"
+  ],
+  "output": "faster-whisper-xxl-r245.4-windows.zip"
+}
