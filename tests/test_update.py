@@ -103,8 +103,13 @@ class UpdateTests(unittest.TestCase):
         self.assertIn(str(new.resolve()), text)
         self.assertIn("999999", text)
         self.assertIn("Move-Item", text)
-        self.assertIn("Start-Process", text)
+        self.assertIn("ProcessStartInfo", text)
+        self.assertIn("UseShellExecute = $false", text)
         self.assertIn("Copy-Item", text)
+        raw = script.read_bytes()
+        self.assertTrue(raw.startswith(b"\xef\xbb\xbf"))
+        self.assertNotIn(b"\r\r\n", raw)
+        self.assertIn("-Encoding UTF8", text)
 
     def test_validate_rejects_bad_manifests(self):
         for bad in ({}, {"version": "1.2.0"}, {"version": "1.2.0", "asset": {"url": "x", "size": 1, "sha256": "bad"}}):

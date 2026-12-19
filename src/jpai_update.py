@@ -274,17 +274,23 @@ def write_swap_script(target_exe: os.PathLike | str, new_exe: os.PathLike | str,
         "        if ((Test-Path -LiteralPath $backup) -and -not (Test-Path -LiteralPath $target)) { Copy-Item -LiteralPath $backup -Destination $target -Force }",
         "        throw",
         "    }",
-        "    Start-Process -FilePath $target -WorkingDirectory (Split-Path -Parent $target)",
-        "    Add-Content -LiteralPath $log -Value ((Get-Date -Format o) + ' OK ' + $target)",
+        "    $psi = New-Object System.Diagnostics.ProcessStartInfo",
+        "    $psi.FileName = $target",
+        "    $psi.WorkingDirectory = (Split-Path -Parent $target)",
+        "    $psi.UseShellExecute = $false",
+        "    [System.Diagnostics.Process]::Start($psi) | Out-Null",
+        "    Add-Content -LiteralPath $log -Encoding UTF8 -Value ((Get-Date -Format o) + ' OK ' + $target)",
         "    Start-Sleep -Seconds 2",
         "    Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue",
         "    Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue",
         "} catch {",
-        "    Add-Content -LiteralPath $log -Value ((Get-Date -Format o) + ' ERROR ' + $_.Exception.Message)",
+        "    Add-Content -LiteralPath $log -Encoding UTF8 -Value ((Get-Date -Format o) + ' ERROR ' + $_.Exception.Message)",
         "    exit 1",
         "}",
     ]
-    script.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8-sig")
+    # Write bytes directly: write_text would translate "\n" to "\r\n" again on
+    # Windows and produce blank lines between every generated statement.
+    script.write_bytes(("\r\n".join(lines) + "\r\n").encode("utf-8-sig"))
     return script
 
 
@@ -297,10 +303,15 @@ def launch_updater(target_exe: os.PathLike | str, new_exe: os.PathLike | str, pi
         raise UpdateError("找不到当前程序文件：" + str(target))
     updates = Path(updates_dir) if updates_dir is not None else target.parent / "data" / "updates"
     script = write_swap_script(target, new_exe, pid if pid is not None else os.getpid(), updates)
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-    subprocess.Popen(
-        ["powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", str(script)],
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        creationflags=flags, close_fds=True,
-    )
+    # CREATE_NO_WINDOW gives the helper its own hidden console without tying it
+    # to the GUI's console. Avoid DETACHED_PROCESS here: with redirected output
+    # Windows PowerShell may exit before parsing the script in that mode.
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    bootstrap_log = updates / "updater-bootstrap.log"
+    with bootstrap_log.open("ab") as bootstrap:
+        subprocess.Popen(
+            ["powershell.exe", "-NoProfile", "-NoLogo", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+            stdin=subprocess.DEVNULL, stdout=bootstrap, stderr=subprocess.STDOUT,
+            creationflags=flags, close_fds=True,
+        )
     return script
