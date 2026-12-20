@@ -569,7 +569,10 @@ fn wav_pcm16_to_raw_f32(wav: &Path, raw: &Path) -> Result<(), String> {
 pub(crate) fn transcribe_superwhisper_native(cfg: &Config, input: &Path, work: &Path, cancel: &AtomicBool, child_pid: &Mutex<Option<u32>>, tx: &Sender<JobUpdate>) -> Result<PathBuf, String> {
     if !cfg.ffmpeg().is_file() { return Err("原生实验引擎需要可用的 ffmpeg.exe 解码音轨（仍未启动 Python）。".into()); }
     if !cfg.superwhisper_native_ready() { return Err("原生实验引擎未就绪：请确认设置中的参考原生库/模型目录及原生运行时目录，并确保 runner、Silero helper、FRCRN 模型文件存在。".into()); }
-    log(tx, "识别引擎：SuperWhisper 原生实验版（Rust；不启动 Python。当前字幕分段/置信度未与参考等价，不替代默认内置引擎）");
+    let native_model = cfg.native_model_alias().to_string();
+    let native_model_dir = cfg.native_model_dir().ok_or_else(|| format!("原生引擎不支持该识别模型：{native_model}。请选择支持日语的多语言模型（large-v3-turbo、large-v3/v2/v1、medium、small、base、tiny）。"))?;
+    if !cfg.native_model_ready() { return Err(format!("原生引擎所选识别模型 {native_model} 未下载或不完整。请在上方模型列表选择并安装该多语言模型。")); }
+    log(tx, format!("识别引擎：SuperWhisper 原生实验版（Rust；不启动 Python；识别模型 {native_model}。当前字幕分段/置信度未与参考等价，不替代默认内置引擎）"));
     stage(tx, "原生实验 · 解码音频…", 0.03);
     let wav = extract_audio(cfg, input, work, cancel, child_pid, tx)?;
     let raw = work.join("native-input.f32");
@@ -584,10 +587,10 @@ pub(crate) fn transcribe_superwhisper_native(cfg: &Config, input: &Path, work: &
     let torch = site.join("torch");
     let path = format!("{};{};{};{};{}", site.join("ctranslate2").display(), torch.join("lib").display(), torch.join("bin").display(), root.join("runtime").join("cuda").display(), std::env::var("PATH").unwrap_or_default());
     let mut cmd = Command::new(cfg.native_runner());
-    cmd.arg(&raw).arg(&root).arg(cfg.native_frcrn_model()).arg(&srt).arg(cfg.native_silero_helper())
+    cmd.arg(&raw).arg(&root).arg(cfg.native_frcrn_model()).arg(&srt).arg(cfg.native_silero_helper()).arg(&native_model_dir)
         .current_dir(cfg.native_runtime_dir()).env("PATH", path).env("RUST_BACKTRACE", "0")
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::from(logfile)).creation_flags(0x08000000);
-    log(tx, "原生实验 · 启动 Rust runner：ClearVoice → Silero → turbo → 切句/过滤/SRT");
+    log(tx, format!("原生实验 · 启动 Rust runner：ClearVoice → Silero → {native_model} → 切句/过滤/SRT"));
     let mut child = cmd.spawn().map_err(|e| format!("无法启动原生 runner：{e}"))?;
     let pid = child.id(); *child_pid.lock().unwrap() = Some(pid);
     if let Some(stdout) = child.stdout.take() {
@@ -649,7 +652,8 @@ pub fn run_job(input: PathBuf, cfg: Config, key: String, reuse: bool, cancel: Ar
     let started = Instant::now();
     if !input.is_file() { return Err("找不到输入文件".into()); }
     let reference_engine = matches!(cfg.recognition_engine.as_str(), "superwhisper" | "superwhisper-native");
-    log(&tx, format!("任务配置 · 识别引擎 {} · 模型 {} · 语言 {} · 设备 {} · 识别模式 {} · 翻译模型 {} · 质量模式 {}", cfg.recognition_engine, if reference_engine { "large-v3-turbo（SuperWhisper）" } else { &cfg.whisper_model }, if reference_engine { "ja" } else { &cfg.language }, cfg.device, if cfg.recognition_engine == "superwhisper" { "增强+VAD+逐区" } else if cfg.recognition_engine == "superwhisper-native" { "原生增强+VAD+CUDA（实验）" } else { &cfg.recognition_mode }, cfg.model, cfg.quality_mode));
+    let task_model = if cfg.recognition_engine == "superwhisper-native" { format!("{}（SuperWhisper 原生实验）", cfg.native_model_alias()) } else if cfg.recognition_engine == "superwhisper" { "large-v3-turbo（SuperWhisper）".into() } else { cfg.whisper_model.clone() };
+    log(&tx, format!("任务配置 · 识别引擎 {} · 模型 {} · 语言 {} · 设备 {} · 识别模式 {} · 翻译模型 {} · 质量模式 {}", cfg.recognition_engine, task_model, if reference_engine { "ja" } else { &cfg.language }, cfg.device, if cfg.recognition_engine == "superwhisper" { "增强+VAD+逐区" } else if cfg.recognition_engine == "superwhisper-native" { "原生增强+VAD+CUDA（实验）" } else { &cfg.recognition_mode }, cfg.model, cfg.quality_mode));
     let temp_root = app_dir().join("temp");
     if let Ok(items) = fs::read_dir(&temp_root) {
         for item in items.flatten() {

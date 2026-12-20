@@ -495,3 +495,32 @@ target because the bundled runtime's numpy is 1.26.
   test cues), removed visible legacy copy, one private cache file; fresh run
   with actual native recognition took 7.28s, produced only `fresh.zh.srt`
   (317 bytes) plus one private cache file and no `.ja.srt` beside video.
+
+## 15. Multilingual model selection for the native engine (v2.7.0)
+
+- New `native_model` config, default `large-v3-turbo` (reference directory).
+  Other supported aliases: large-v3, large-v2, large-v1, medium, small, base,
+  tiny. They resolve to existing installed CTranslate2 packs under `models_dir`;
+  English-only models are omitted from native selection. Missing multilingual
+  models use the existing dependency installer; native model alias is passed to
+  that installer instead of the built-in engine's separate selection.
+- Updated native runner accepts optional sixth argument = model directory.
+  Five-argument calls still use reference turbo. Core appends `native_model_dir`;
+  logs/TaskResult show the chosen model and runner prints native_model_choice.
+- Built-in faster-whisper packs lacked preprocessor_config.json and initially
+  failed ct2rs load with os error 2. Fork now derives the standard Whisper
+  frontend only when that file is absent, from model config num_mel_bins:
+  80 filters for medium, 128 for large-v3. No model directory writes or weight
+  copies. Explicit preprocessor_config.json remains authoritative.
+- Real 16.951s PCM tests:
+  - medium: native runner exit 0, 9.13s, 5 cues / 283 bytes. GUI job with real
+    model selection, simulated DeepSeek and no cache: exit 0, 7.18s, log choice
+    `faster-whisper-medium`, final only medium.zh.srt with 5 mock-Chinese cues.
+  - large-v3: native runner exit 0, 12.38s, model load 3.86s, 9 cues / 476
+    bytes. It worked with 128-mel inference but fragmentation on this clip was
+    worse than medium/turbo; model size alone is not a quality guarantee.
+- Runtime v2 pins: runner 7,319,040 bytes, SHA-256
+  176809fcb494c3bee6584c8a78e5017dc5d50056453445e4be5e6c22a8450b57.
+  Existing native_runtime_dir without this exact runner is not ready and auto
+  provisioning replaces it. OSS/GitHub URLs moved to native/v2 and
+  native-runtime-v2 so v2.6.x still pinned to v1 remains consistent.

@@ -101,12 +101,12 @@ impl Studio {
             deps_loading: false, deps_status: String::new(), deps_progress: 0.0, deps_cancel: None, saved_note: String::new(), job_log: String::new(),
             native_dl_busy: false, native_dl_attempted: false, native_dl_status: String::new(), native_dl_progress: 0.0, native_dl_cancel: None }
     }
-    fn model_alias(&self) -> String { self.draft.whisper_model.clone() }
+    fn model_alias(&self) -> String { if self.using_native() && self.draft.native_model_alias() != "large-v3-turbo" { self.draft.native_model_alias().to_string() } else { self.draft.whisper_model.clone() } }
     fn selected_model(&self) -> Option<CatalogModel> { updater::catalog().into_iter().find(|m| m.alias() == self.draft.whisper_model) }
     fn using_superwhisper(&self) -> bool { matches!(self.draft.recognition_engine.as_str(), "superwhisper" | "superwhisper-native") }
     fn using_native(&self) -> bool { self.draft.recognition_engine == "superwhisper-native" }
     fn recognition_ready(&self) -> bool { if self.using_native() { self.draft.superwhisper_native_ready() } else if self.using_superwhisper() { self.draft.superwhisper_ready() } else { self.draft.engine_ready() && self.draft.model_ready() } }
-    fn needs_deps(&self) -> bool { if self.using_superwhisper() { false } else { !self.draft.engine_ready() || !self.draft.model_ready() } }
+    fn needs_deps(&self) -> bool { if self.using_native() { !self.draft.engine_ready() || (self.draft.native_model_alias() != "large-v3-turbo" && !self.draft.native_model_ready()) } else if self.using_superwhisper() { false } else { !self.draft.engine_ready() || !self.draft.model_ready() } }
     fn save_config(&mut self) {
         self.draft.language = self.selected_model().map(|m| if m.supports_japanese { "ja".into() } else { "en".into() }).unwrap_or_else(|| "ja".into());
         if let Err(e) = self.draft.save() { self.error = Some(e); }
@@ -308,17 +308,18 @@ impl Studio {
         let models = updater::catalog();
         let mut chosen: Option<CatalogModel> = None;
         for (heading, japanese) in [("日语 / 多语言", true), ("仅英文", false)] {
+            if self.using_native() && !japanese { continue; }
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(heading).size(11.0).color(SUB));
                 for m in models.iter().filter(|m| m.supports_japanese == japanese) {
                     let alias = m.alias();
-                    let active = self.draft.whisper_model == alias;
+                    let active = if self.using_native() { self.draft.native_model_alias() == alias } else { self.draft.whisper_model == alias };
                     let button = egui::Button::new(RichText::new(&alias).size(12.0).color(if active { ACCENT } else { SUB }))
                         .fill(if active { ACCENT_SOFT } else { Color32::from_rgb(246, 247, 250) })
                         .stroke(if active { Stroke::new(1.0, ACCENT) } else { Stroke::NONE })
                         .corner_radius(7).min_size(Vec2::new(44.0, 26.0));
-            let hover = if self.running { "正在执行任务；完成后才能切换识别模型".to_string() } else if self.using_superwhisper() { "当前由 SuperWhisper 外部引擎识别；内置模型仅切回内置引擎时生效".to_string() } else { format!("{}  ·  {}", m.id, updater::human_size(m.total_size)) };
-            if ui.add_enabled(!self.running && !self.using_superwhisper(), button).on_hover_text(hover).clicked() {
+            let hover = if self.running { "正在执行任务；完成后才能切换识别模型".to_string() } else if self.using_native() { format!("{}  ·  {}  ·  原生引擎使用多语言 CTranslate2 模型", m.id, updater::human_size(m.total_size)) } else if self.using_superwhisper() { "当前由 SuperWhisper 外部引擎识别；内置模型仅切回内置引擎时生效".to_string() } else { format!("{}  ·  {}", m.id, updater::human_size(m.total_size)) };
+            if ui.add_enabled(!self.running && (!self.using_superwhisper() || self.using_native()), button).on_hover_text(hover).clicked() {
                         chosen = Some(m.clone());
                     }
                 }
@@ -326,7 +327,8 @@ impl Studio {
             ui.add_space(2.0);
         }
         if let Some(m) = chosen {
-            self.draft.whisper_model = m.alias();
+            if self.using_native() { self.draft.native_model = m.alias(); }
+            else { self.draft.whisper_model = m.alias(); }
             self.draft.language = if m.supports_japanese { "ja".into() } else { "en".into() };
             self.save_config();
         }
@@ -498,7 +500,13 @@ impl Studio {
                     }
                     if !self.native_dl_status.is_empty() && !self.native_dl_busy { ui.label(RichText::new(&self.native_dl_status).size(11.0).color(if self.draft.native_runtime_assets_ready() { GREEN } else { RED })); }
                 }
-                ui.label(RichText::new(if self.using_native() { "实验原生后端：Rust 调度 ClearVoice → Silero/VAD → large-v3-turbo CUDA → 切句/过滤 → SRT，不启动 Python。真实片段对照中当前分段数量与参考仍不等价，日志会输出各阶段耗时；翻译仍由 DeepSeek 完成，不启动 Qwen。默认内置引擎保持不变。" } else { "完整使用参考程序自带组件：ClearVoice 语音增强 → Silero 双阈值 VAD → 漏检回扫 → large-v3-turbo/CUDA float16 逐区识别 → 词间停顿切句 → 幻觉过滤与去重。翻译仍由上方 DeepSeek 完成，不启动 Qwen 翻译服务。" }).size(11.0).color(SUB));
+                ui.label(RichText::new(if self.using_native() { format!("实验原生后端：Rust 调度 ClearVoice → Silero/VAD → {} CUDA → 切句/过滤 → SRT，不启动 Python。当前分段数量/词对齐未与参考完全等价；翻译仍由 DeepSeek 完成，不启动 Qwen。", self.draft.native_model_alias()) } else { "完整使用参考程序自带组件：ClearVoice 语音增强 → Silero 双阈值 VAD → 漏检回扫 → large-v3-turbo/CUDA float16 逐区识别 → 词间停顿切句 → 幻觉过滤与去重。翻译仍由上方 DeepSeek 完成，不启动 Qwen 翻译服务。".into() }).size(11.0).color(SUB));
+                if self.using_native() {
+                    ui.add_space(6.0);
+                    ui.label(label("原生识别模型"));
+                    self.model_selector(ui);
+                    ui.label(RichText::new("默认 large-v3-turbo 来自 SuperWhisper 参考目录；也可选上方任何已下载的日语/多语言模型，缺失时会沿用组件安装流程下载。仅英文模型不适用于日语原生流程。各模型准确度、速度和分段结果可能不同。").size(11.0).color(SUB));
+                }
             } else {
                 ui.add_space(4.0);
                 ui.label(label("模型"));
@@ -697,6 +705,6 @@ mod tests {
     }
     #[test]
     fn version_and_hashes() {
-        assert_eq!(config::VERSION, "2.6.2"); assert_eq!(core::sha256(b"abc").len(), 64); assert!(updater::human_size(1073741824).contains("GB"));
+        assert_eq!(config::VERSION, "2.7.0"); assert_eq!(core::sha256(b"abc").len(), 64); assert!(updater::human_size(1073741824).contains("GB"));
     }
 }

@@ -192,7 +192,7 @@ pub fn install_dependencies<F: FnMut(String,f32)>(cfg: &Config, alias: &str, man
 }
 
 const NATIVE_RUNTIME_FILES: [(&str, u64, &str); 3] = [
-    ("jpai-native-runner.exe", 7_291_904, "14a0ed976bc426bed49884b18b77a02a113c4366daa43fea963a1066fc275838"),
+    ("jpai-native-runner.exe", 7_319_040, "176809fcb494c3bee6584c8a78e5017dc5d50056453445e4be5e6c22a8450b57"),
     ("jpai-silero-helper.exe", 24_374_272, "7adcc2042b03ddabcee6813d38e076f624602d417c5ab7f64c688b90dc79cad7"),
     ("frcrn_traced.pt", 59_939_160, "52d276ef13b7cd70f13445cf36a815290e13e17d56ffb9b53ea399ee7cbbbe1e"),
 ];
@@ -203,7 +203,7 @@ pub fn install_native_runtime<F: FnMut(String, f32)>(dest: &Path, cancel: &Atomi
     let total: u64 = NATIVE_RUNTIME_FILES.iter().map(|x| x.1).sum();
     let mut completed = 0u64;
     for (name, size, sha) in NATIVE_RUNTIME_FILES {
-        let urls = vec![format!("{OSS_BASE}/native/v1/{name}"), format!("https://github.com/{REPO}/releases/download/native-runtime-v1/{name}")];
+        let urls = vec![format!("{OSS_BASE}/native/v2/{name}"), format!("https://github.com/{REPO}/releases/download/native-runtime-v2/{name}")];
         download(&urls, &dest.join(name), size, sha, cancel, &mut |done, _, state| {
             progress(format!("原生运行时 · {name} · {state}"), (completed + done.min(size)) as f32 / total as f32);
         })?;

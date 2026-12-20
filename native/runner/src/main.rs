@@ -121,7 +121,10 @@ fn run() -> Result<()> {
     println!("native_vad primary={} sensitive={} combined={} primary_first={:?} gap_ms={}", primary.len(), sensitive.len(), regions.len(), primary.first(), started.elapsed().as_millis());
 
     let started = Instant::now();
-    let model_dir = root.join("models/whisper/large-v3-turbo");
+    // Optional sixth argument selects any multilingual CTranslate2 Whisper model.
+    // Keep the old five-argument behavior for bundled/reference turbo compatibility.
+    let model_dir = std::env::args().nth(6).map(PathBuf::from).unwrap_or_else(|| root.join("models/whisper/large-v3-turbo"));
+    println!("native_model_choice path={}", model_dir.display());
     let whisper = Whisper::new(&model_dir, Ct2Config { device: Ct2Device::CUDA, compute_type: ComputeType::FLOAT16, ..Default::default() })?;
     let prompt = build_initial_prompt(&root);
     println!("native_prompt chars={} vocab_file_found={}", prompt.chars().count(), prompt.contains("語彙候補："));

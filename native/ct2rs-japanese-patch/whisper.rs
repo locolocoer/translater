@@ -95,7 +95,8 @@ impl Whisper {
         Ok(Self {
             whisper: sys::Whisper::new(&model_path, config)?,
             tokenizer: hf::Tokenizer::new(&model_path)?,
-            config: PreprocessorConfig::read(model_path.as_ref().join(PREPROCESSOR_CONFIG_FILE))?,
+            config: PreprocessorConfig::read(model_path.as_ref().join(PREPROCESSOR_CONFIG_FILE))
+                .or_else(|e| if model_path.as_ref().join(PREPROCESSOR_CONFIG_FILE).exists() { Err(e) } else { PreprocessorConfig::standard_for_model(model_path.as_ref()) })?,
         })
     }
 
@@ -833,6 +834,18 @@ struct PreprocessorConfig {
 }
 
 impl PreprocessorConfig {
+    /// Built-in Faster-Whisper model packs omit the standalone Hugging Face
+    /// preprocessor_config.json. Derive the same standard Whisper frontend from
+    /// the model's num_mel_bins (80 for medium, 128 for large-v3).
+    fn standard_for_model(model_path: &Path) -> Result<Self> {
+        let raw = std::fs::read_to_string(model_path.join("config.json"))?;
+        let value: serde_json::Value = serde_json::from_str(&raw)?;
+        let feature_size = value["num_mel_bins"].as_u64().unwrap_or(80) as usize;
+        if feature_size != 80 && feature_size != 128 { return Err(anyhow!("unsupported Whisper mel bin count: {feature_size}")); }
+        let sampling_rate = 16000usize; let n_fft = 400usize;
+        let mel_filters = mel(sampling_rate as f64, n_fft, feature_size, None, None, false, true);
+        Ok(Self { chunk_length: 30, feature_extractor_type: "WhisperFeatureExtractor".into(), feature_size, hop_length: 160, n_fft, n_samples: 480000, nb_max_frames: 3000, padding_side: "right".into(), padding_value: 0.0, processor_class: "WhisperProcessor".into(), return_attention_mask: false, sampling_rate, mel_filters })
+    }
     fn read<T: AsRef<Path>>(path: T) -> Result<Self> {
         let file = File::open(path)?;
         let reader = BufReader::new(file);

@@ -31,14 +31,14 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path assets\native | Out-Null
           $hashes = @{
-            'jpai-native-runner.exe' = '14a0ed976bc426bed49884b18b77a02a113c4366daa43fea963a1066fc275838'
+            'jpai-native-runner.exe' = '176809fcb494c3bee6584c8a78e5017dc5d50056453445e4be5e6c22a8450b57'
             'jpai-silero-helper.exe' = '7adcc2042b03ddabcee6813d38e076f624602d417c5ab7f64c688b90dc79cad7'
             'frcrn_traced.pt' = '52d276ef13b7cd70f13445cf36a815290e13e17d56ffb9b53ea399ee7cbbbe1e'
           }
           foreach ($name in $hashes.Keys) {
             $dest = Join-Path 'assets\native' $name
-            $oss = "https://fryappstore.oss-cn-beijing.aliyuncs.com/jpai/native/v1/$name"
-            $staging = "https://github.com/locolocoer/translater/releases/download/native-runtime-v1/$name"
+            $oss = "https://fryappstore.oss-cn-beijing.aliyuncs.com/jpai/native/v2/$name"
+            $staging = "https://github.com/locolocoer/translater/releases/download/native-runtime-v2/$name"
             try { Invoke-WebRequest -Uri $oss -OutFile $dest -ErrorAction Stop }
             catch { Write-Host "OSS mirror not ready for $name; using staged native runtime asset"; Invoke-WebRequest -Uri $staging -OutFile $dest }
             $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $dest).Hash.ToLower()
@@ -99,7 +99,7 @@ jobs:
         run: |
           mkdir -p release-files/native
           for f in jpai-native-runner.exe jpai-silero-helper.exe frcrn_traced.pt; do
-            curl -fsSL --retry 3 "https://github.com/locolocoer/translater/releases/download/native-runtime-v1/$f" -o "release-files/native/$f"
+            curl -fsSL --retry 3 "https://github.com/locolocoer/translater/releases/download/native-runtime-v2/$f" -o "release-files/native/$f"
           done
       - name: Mirror native runtime payloads to OSS
         if: env.OSS_READY == 'true'
@@ -111,7 +111,7 @@ jobs:
           set -euo pipefail
           "$RUNNER_TEMP/ossutil" config -e "$OSS_ENDPOINT" -i "$OSS_ACCESS_KEY_ID" -k "$OSS_ACCESS_KEY_SECRET" >/dev/null
           for f in jpai-native-runner.exe jpai-silero-helper.exe frcrn_traced.pt; do
-            "$RUNNER_TEMP/ossutil" cp -f "release-files/native/$f" "oss://${OSS_BUCKET}/jpai/native/v1/$f" --acl public-read
+            "$RUNNER_TEMP/ossutil" cp -f "release-files/native/$f" "oss://${OSS_BUCKET}/jpai/native/v2/$f" --acl public-read
           done
       - name: Upload EXE, installer and latest.json to OSS
         if: env.OSS_READY == 'true'

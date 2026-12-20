@@ -34,6 +34,7 @@ model\faster-whisper-large-v3\model.bin
 ## 使用
 
 - **生成字幕**：选择视频或字幕 → 输出“中文 / 双语 / 两者” → 选择识别模型 → 开始。已有同名 `.ja.srt` 时默认复用外部原稿；本程序新识别的日语原稿存入应用私有缓存，视频旁只生成所选的中文/双语目标文件。
+- **原生实验引擎的模型选择**：默认 `large-v3-turbo`（SuperWhisper 参考目录），也可在原生引擎设置中选择已安装的 `large-v3`、`large-v2`、`large-v1`、`medium`、`small`、`base`、`tiny` 多语言模型；仅英文模型不用于日语原生流程。
 - **设置**：DeepSeek API Key、模型、接口、批量大小；Whisper 模型、CUDA/CPU、引擎目录、模型目录。
 - API Key 用 Windows DPAPI 加密保存到 `%LOCALAPPDATA%\JpAiStudio\key.dpapi`；配置、翻译缓存在同一目录。
 - **翻译质量**：默认温度 0.05，每批附带前 4 / 后 3 条原文只读上下文；设置支持术语表（每行 `原文=译文`）与“精细”模式（初译后审校）。上下文、术语表、模型或质量模式变化会使旧缓存失效。

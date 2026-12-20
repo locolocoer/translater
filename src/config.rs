@@ -54,6 +54,7 @@ pub struct Config {
     pub recognition_engine: String,
     pub superwhisper_dir: String,
     pub native_runtime_dir: String,
+    pub native_model: String,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -72,6 +73,7 @@ impl Default for Config {
             recognition_engine: "builtin".into(),
             superwhisper_dir: r"D:\baidudown\AI视频中文字幕生成工具\SuperWhisper\SuperWhisper".into(),
             native_runtime_dir: String::new(),
+            native_model: "large-v3-turbo".into(),
         }
     }
 }
@@ -102,6 +104,7 @@ impl Config {
         if c.recognition_mode != "quality" { c.recognition_mode = "fast".into(); }
         if !matches!(c.recognition_engine.as_str(), "superwhisper" | "superwhisper-native") { c.recognition_engine = "builtin".into(); }
         if c.superwhisper_dir.trim().is_empty() { c.superwhisper_dir = Config::default().superwhisper_dir; }
+        if c.native_model.trim().is_empty() { c.native_model = "large-v3-turbo".into(); }
         c
     }
     pub fn save(&self) -> Result<(), String> {
@@ -115,9 +118,12 @@ impl Config {
         self.engine_exe().is_file() && self.ffmpeg().is_file() && PathBuf::from(&self.engine_dir).join("_xxl_data").is_dir()
     }
     pub fn model_dir(&self) -> PathBuf {
-        let folder = if let Some(rest) = self.whisper_model.strip_prefix("distil-") {
+        self.model_dir_for_alias(&self.whisper_model)
+    }
+    pub fn model_dir_for_alias(&self, alias: &str) -> PathBuf {
+        let folder = if let Some(rest) = alias.strip_prefix("distil-") {
             format!("faster-distil-whisper-{rest}")
-        } else { format!("faster-whisper-{}", self.whisper_model) };
+        } else { format!("faster-whisper-{alias}") };
         PathBuf::from(&self.models_dir).join(folder)
     }
     pub fn model_ready(&self) -> bool {
@@ -139,12 +145,26 @@ impl Config {
         let bundled = install_root().join("native");
         // v2.6.0 installers already carry the payloads here. Older auto-updated
         // single EXEs do not, so use a writable per-user cache for on-demand download.
-        if bundled.join("jpai-native-runner.exe").is_file() && bundled.join("jpai-silero-helper.exe").is_file() && bundled.join("frcrn_traced.pt").is_file() { bundled } else { app_dir().join("native-runtime").join("v1") }
+        let runner_ok = fs::metadata(bundled.join("jpai-native-runner.exe")).map(|m| m.len() == 7_319_040).unwrap_or(false);
+        if runner_ok && bundled.join("jpai-silero-helper.exe").is_file() && bundled.join("frcrn_traced.pt").is_file() { bundled } else { app_dir().join("native-runtime").join("v2") }
     }
     pub fn native_runner(&self) -> PathBuf { self.native_runtime_dir().join("jpai-native-runner.exe") }
     pub fn native_silero_helper(&self) -> PathBuf { self.native_runtime_dir().join("jpai-silero-helper.exe") }
     pub fn native_frcrn_model(&self) -> PathBuf { self.native_runtime_dir().join("frcrn_traced.pt") }
-    pub fn native_runtime_assets_ready(&self) -> bool { self.native_runner().is_file() && self.native_silero_helper().is_file() && self.native_frcrn_model().is_file() }
+    pub fn native_runtime_assets_ready(&self) -> bool { fs::metadata(self.native_runner()).map(|m| m.len() == 7_319_040).unwrap_or(false) && self.native_silero_helper().is_file() && self.native_frcrn_model().is_file() }
+    /// Native engine follows its own model selection; turbo remains the default from the reference root.
+    pub fn native_model_alias(&self) -> &str { if self.native_model.trim().is_empty() { "large-v3-turbo" } else { self.native_model.trim() } }
+    pub fn native_model_dir(&self) -> Option<PathBuf> {
+        match self.native_model_alias() {
+            "large-v3-turbo" => Some(self.superwhisper_root().join("models").join("whisper").join("large-v3-turbo")),
+            alias @ ("large-v3" | "large-v2" | "large-v1" | "medium" | "small" | "base" | "tiny") => Some(self.model_dir_for_alias(alias)),
+            _ => None,
+        }
+    }
+    pub fn native_model_ready(&self) -> bool {
+        let Some(d) = self.native_model_dir() else { return false; };
+        d.join("model.bin").is_file() && d.join("config.json").is_file() && d.join("tokenizer.json").is_file() && (d.join("preprocessor_config.json").is_file() || d.join("vocabulary.json").is_file() || d.join("vocabulary.txt").is_file())
+    }
     /// Native engine uses only DLL weights/assets from the reference; no Python executable or bridge script.
     pub fn superwhisper_native_ready(&self) -> bool {
         let r = self.superwhisper_root();
@@ -153,8 +173,8 @@ impl Config {
         self.native_runtime_assets_ready()
             && torch.join("lib").join("torch_cuda.dll").is_file() && ct2.join("ctranslate2.dll").is_file()
             && r.join("runtime").join("cuda").is_dir()
-            && r.join("models").join("whisper").join("large-v3-turbo").join("model.bin").is_file()
             && r.join("runtime").join("python").join("Lib").join("site-packages").join("faster_whisper").join("assets").join("silero_vad_v6.onnx").is_file()
+            && self.native_model_ready()
     }
 }
 
