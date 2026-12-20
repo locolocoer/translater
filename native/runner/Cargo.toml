@@ -1,0 +1,17 @@
+[package]
+name = "jpai-native-runner"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tch = "=0.20.0"
+libloading = "0.8"
+ct2rs = { path = "../ct2rs-system", default-features = false, features = ["whisper", "system", "cuda-dynamic-loading"] }
+jpai-vad-core = { path = "../../translater/native/vad-core" }
+jpai-postprocess-core = { path = "../../translater/native/postprocess-core" }
+jpai-segment-core = { path = "../../translater/native/segment-core" }
+anyhow = "1"
+serde_json = "1"
+
+[patch.crates-io]
+ct2rs-sys = { path = "../ct2rs-sys-system" }

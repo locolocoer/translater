@@ -26,6 +26,25 @@ jobs:
         run: cargo test --locked
       - name: Build native Rust executable
         run: cargo build --release --locked
+      - name: Fetch hash-pinned native runtime payloads for installer
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path assets\native | Out-Null
+          $hashes = @{
+            'jpai-native-runner.exe' = '14a0ed976bc426bed49884b18b77a02a113c4366daa43fea963a1066fc275838'
+            'jpai-silero-helper.exe' = '7adcc2042b03ddabcee6813d38e076f624602d417c5ab7f64c688b90dc79cad7'
+            'frcrn_traced.pt' = '52d276ef13b7cd70f13445cf36a815290e13e17d56ffb9b53ea399ee7cbbbe1e'
+          }
+          foreach ($name in $hashes.Keys) {
+            $dest = Join-Path 'assets\native' $name
+            $oss = "https://fryappstore.oss-cn-beijing.aliyuncs.com/jpai/native/v1/$name"
+            $staging = "https://github.com/locolocoer/translater/releases/download/native-runtime-v1/$name"
+            try { Invoke-WebRequest -Uri $oss -OutFile $dest -ErrorAction Stop }
+            catch { Write-Host "OSS mirror not ready for $name; using staged native runtime asset"; Invoke-WebRequest -Uri $staging -OutFile $dest }
+            $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $dest).Hash.ToLower()
+            if ($actual -ne $hashes[$name]) { throw "SHA-256 mismatch for native runtime $name" }
+            Write-Host "native runtime $name $((Get-Item $dest).Length) bytes hash OK"
+          }
       - name: Install NSIS and build installer wizard
         shell: pwsh
         run: |
@@ -34,7 +53,7 @@ jobs:
           $version = (python tools/check_version.py).Trim()
           $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
           New-Item -ItemType Directory -Force -Path release-files | Out-Null
-          & $makensis /V2 "/DVERSION=$version" "/DSOURCE_EXE=$(Resolve-Path target\release\JpAiStudio.exe)" "/DSOURCE_ICO=$(Resolve-Path 'dist\SubtitleTranslate - JpAi.ico')" "/DOUT_FILE=$(Join-Path (Resolve-Path release-files) "JpAi-Studio-Setup-v$version.exe")" installer\JpAiStudio.nsi
+          & $makensis /V2 "/DVERSION=$version" "/DSOURCE_EXE=$(Resolve-Path target\release\JpAiStudio.exe)" "/DSOURCE_NATIVE=$(Resolve-Path assets\native)" "/DSOURCE_ICO=$(Resolve-Path 'dist\SubtitleTranslate - JpAi.ico')" "/DOUT_FILE=$(Join-Path (Resolve-Path release-files) "JpAi-Studio-Setup-v$version.exe")" installer\JpAiStudio.nsi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/make_release_manifest.py --version $version --exe target/release/JpAiStudio.exe --output-dir release-files --tag "${{ github.ref_name }}" --notes-output release-files/release-notes.md --installer "release-files\JpAi-Studio-Setup-v$version.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -75,6 +94,25 @@ jobs:
         if: env.OSS_READY == 'true'
         run: |
           curl -fsSL --retry 3 https://gosspublic.alicdn.com/ossutil/1.7.18/ossutil64 -o "$RUNNER_TEMP/ossutil" && chmod +x "$RUNNER_TEMP/ossutil"
+      - name: Download native runtime payloads for OSS mirror
+        if: env.OSS_READY == 'true'
+        run: |
+          mkdir -p release-files/native
+          for f in jpai-native-runner.exe jpai-silero-helper.exe frcrn_traced.pt; do
+            curl -fsSL --retry 3 "https://github.com/locolocoer/translater/releases/download/native-runtime-v1/$f" -o "release-files/native/$f"
+          done
+      - name: Mirror native runtime payloads to OSS
+        if: env.OSS_READY == 'true'
+        continue-on-error: true
+        env:
+          OSS_ACCESS_KEY_ID: ${{ secrets.OSS_ACCESS_KEY_ID }}
+          OSS_ACCESS_KEY_SECRET: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/ossutil" config -e "$OSS_ENDPOINT" -i "$OSS_ACCESS_KEY_ID" -k "$OSS_ACCESS_KEY_SECRET" >/dev/null
+          for f in jpai-native-runner.exe jpai-silero-helper.exe frcrn_traced.pt; do
+            "$RUNNER_TEMP/ossutil" cp -f "release-files/native/$f" "oss://${OSS_BUCKET}/jpai/native/v1/$f" --acl public-read
+          done
       - name: Upload EXE, installer and latest.json to OSS
         if: env.OSS_READY == 'true'
         continue-on-error: true

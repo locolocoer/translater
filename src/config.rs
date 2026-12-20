@@ -53,6 +53,7 @@ pub struct Config {
     pub recognition_mode: String,
     pub recognition_engine: String,
     pub superwhisper_dir: String,
+    pub native_runtime_dir: String,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -70,6 +71,7 @@ impl Default for Config {
             recognition_mode: "fast".into(),
             recognition_engine: "builtin".into(),
             superwhisper_dir: r"D:\baidudown\AI视频中文字幕生成工具\SuperWhisper\SuperWhisper".into(),
+            native_runtime_dir: String::new(),
         }
     }
 }
@@ -98,7 +100,7 @@ impl Config {
         if c.quality_mode != "precise" { c.quality_mode = "standard".into(); }
         if c.review_model.trim().is_empty() { c.review_model = "deepseek-reasoner".into(); }
         if c.recognition_mode != "quality" { c.recognition_mode = "fast".into(); }
-        if c.recognition_engine != "superwhisper" { c.recognition_engine = "builtin".into(); }
+        if !matches!(c.recognition_engine.as_str(), "superwhisper" | "superwhisper-native") { c.recognition_engine = "builtin".into(); }
         if c.superwhisper_dir.trim().is_empty() { c.superwhisper_dir = Config::default().superwhisper_dir; }
         c
     }
@@ -131,6 +133,23 @@ impl Config {
             && r.join("models").join("whisper").join("large-v3-turbo").join("model.bin").is_file()
             && r.join("checkpoints").join("FRCRN_SE_16K").join("last_best_checkpoint").is_file()
             && r.join("runtime").join("cuda").is_dir()
+    }
+    pub fn native_runtime_dir(&self) -> PathBuf {
+        if self.native_runtime_dir.trim().is_empty() { install_root().join("native") } else { PathBuf::from(self.native_runtime_dir.trim()) }
+    }
+    pub fn native_runner(&self) -> PathBuf { self.native_runtime_dir().join("jpai-native-runner.exe") }
+    pub fn native_silero_helper(&self) -> PathBuf { self.native_runtime_dir().join("jpai-silero-helper.exe") }
+    pub fn native_frcrn_model(&self) -> PathBuf { self.native_runtime_dir().join("frcrn_traced.pt") }
+    /// Native engine uses only DLL weights/assets from the reference; no Python executable or bridge script.
+    pub fn superwhisper_native_ready(&self) -> bool {
+        let r = self.superwhisper_root();
+        let torch = r.join("runtime").join("python").join("Lib").join("site-packages").join("torch");
+        let ct2 = r.join("runtime").join("python").join("Lib").join("site-packages").join("ctranslate2");
+        self.native_runner().is_file() && self.native_silero_helper().is_file() && self.native_frcrn_model().is_file()
+            && torch.join("lib").join("torch_cuda.dll").is_file() && ct2.join("ctranslate2.dll").is_file()
+            && r.join("runtime").join("cuda").is_dir()
+            && r.join("models").join("whisper").join("large-v3-turbo").join("model.bin").is_file()
+            && r.join("runtime").join("python").join("Lib").join("site-packages").join("faster_whisper").join("assets").join("silero_vad_v6.onnx").is_file()
     }
 }
 

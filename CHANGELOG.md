@@ -1,5 +1,15 @@
 # 更新记录
 
+## [2.6.0] - 2026-12-20
+
+### 可选实验引擎：SuperWhisper 原生 Rust，不启动 Python
+
+- 设置 → Whisper → 识别引擎新增 **SuperWhisper 原生实验 · 无 Python（分段未等价）**。默认仍是内置 Faster-Whisper-XXL；原 SuperWhisper 桥接、内置模型、DeepSeek 上下文翻译/术语表/质量审校和日志保持。
+- 安装包新增 `native` 目录：原生 Rust runner、Silero 原生 helper、TorchScript FRCRN 模型。原生流程由 Rust 控制 ClearVoice 增强 → Silero 双阈值 VAD/漏检回扫 → CUDA large-v3-turbo → 日语 Unicode 词分组/停顿切句 → 置信度过滤去重 → SRT，再交回原有 DeepSeek 翻译流程。只使用参考目录的原生 DLL 与权重，不要求或启动其 Python 解释器；音轨解码仍由现有 ffmpeg 完成。不会启动参考的 Qwen 本地翻译。
+- **诚实限制：仍是实验后端，未达到参考等价。** 同一真实片段参考 Python 得到4条/279字节；集成后的原生路径得到6条/305字节。基础初始提示词已恢复，但原生词对齐仍会把连续句拆得更碎，且 `ct2rs` 未提供参考的真实段置信度（当前为近似），因此不能保证文本、分段时间和过滤结果一致。界面与日志明确标“实验/分段未等价”，不建议用它替代默认引擎。
+- 原生运行时已随安装包提供，但仍需用户原有 SuperWhisper 参考目录中的 `models/whisper/large-v3-turbo`、LibTorch/CTranslate2/CUDA 原生库与 Silero ONNX；参考目录可选择/更改。若通过旧版自动更新只替换 EXE，不会补装 `native`，请使用 v2.6.0 安装包或完整便携版；设置页会显示原生运行时是否就绪。
+- 真实 GUI 原生路径（含 ffmpeg 解码）实测约数秒完成片段；没有进行原生长片显存/吞吐基准或多模型回归，不把小样结果宣传为全面性能保证。
+
 ## [2.5.1] - 2026-12-20
 
 - **恢复完整 ClearVoice 预增强，不再跳过**。根因不是 ClearVoice 与 Rust 不兼容，而是 ClearVoice→Librosa→Numba 导入时在默认源码缓存目录创建临时文件反复重试，占满 CPU。通过给外部识别子进程设置任务内可写的 `NUMBA_CACHE_DIR` 解决。

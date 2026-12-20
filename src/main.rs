@@ -101,8 +101,9 @@ impl Studio {
     }
     fn model_alias(&self) -> String { self.draft.whisper_model.clone() }
     fn selected_model(&self) -> Option<CatalogModel> { updater::catalog().into_iter().find(|m| m.alias() == self.draft.whisper_model) }
-    fn using_superwhisper(&self) -> bool { self.draft.recognition_engine == "superwhisper" }
-    fn recognition_ready(&self) -> bool { if self.using_superwhisper() { self.draft.superwhisper_ready() } else { self.draft.engine_ready() && self.draft.model_ready() } }
+    fn using_superwhisper(&self) -> bool { matches!(self.draft.recognition_engine.as_str(), "superwhisper" | "superwhisper-native") }
+    fn using_native(&self) -> bool { self.draft.recognition_engine == "superwhisper-native" }
+    fn recognition_ready(&self) -> bool { if self.using_native() { self.draft.superwhisper_native_ready() } else if self.using_superwhisper() { self.draft.superwhisper_ready() } else { self.draft.engine_ready() && self.draft.model_ready() } }
     fn needs_deps(&self) -> bool { if self.using_superwhisper() { false } else { !self.draft.engine_ready() || !self.draft.model_ready() } }
     fn save_config(&mut self) {
         self.draft.language = self.selected_model().map(|m| if m.supports_japanese { "ja".into() } else { "en".into() }).unwrap_or_else(|| "ja".into());
@@ -261,7 +262,7 @@ impl Studio {
                 });
                 ui.label(RichText::new(&self.update_note).size(11.0).color(ACCENT));
                 ui.add_space(8.0);
-                let (ready, text) = if self.recognition_ready() { (GREEN, if self.using_superwhisper() { "SuperWhisper 已就绪" } else { "识别环境已就绪" }) } else { (AMBER, "识别环境未就绪") };
+                let (ready, text) = if self.recognition_ready() { (GREEN, if self.using_native() { "原生实验引擎已就绪" } else if self.using_superwhisper() { "SuperWhisper 已就绪" } else { "识别环境已就绪" }) } else { (AMBER, "识别环境未就绪") };
                 ui.label(RichText::new(format!("●  {text}")).size(11.0).color(ready));
                 ui.add_space(4.0);
                 ui.label(RichText::new("15 个模型可选").size(11.0).color(SUB));
@@ -308,7 +309,7 @@ impl Studio {
                 let key_ok = !self.api_key.trim().is_empty();
                 ui.label(RichText::new(if key_ok { "● DeepSeek 已配置" } else { "● DeepSeek 未配置" }).size(11.0).color(if key_ok { GREEN } else { RED }));
                 ui.add_space(6.0);
-                ui.label(RichText::new(if self.recognition_ready() { if self.using_superwhisper() { "● SuperWhisper 已就绪" } else { "● Whisper 已就绪" } } else { if self.using_superwhisper() { "● SuperWhisper 未就绪" } else { "● Whisper 未就绪" } }).size(11.0).color(if self.recognition_ready() { GREEN } else { AMBER }));
+                ui.label(RichText::new(if self.recognition_ready() { if self.using_native() { "● 原生实验引擎已就绪" } else if self.using_superwhisper() { "● SuperWhisper 已就绪" } else { "● Whisper 已就绪" } } else { if self.using_native() { "● 原生实验引擎未就绪" } else if self.using_superwhisper() { "● SuperWhisper 未就绪" } else { "● Whisper 未就绪" } }).size(11.0).color(if self.recognition_ready() { GREEN } else { AMBER }));
             });
         });
         ui.add_space(12.0);
@@ -358,7 +359,7 @@ impl Studio {
             ui.label(label("识别模型"));
             self.model_selector(ui);
             if self.using_superwhisper() {
-                ui.label(RichText::new("当前识别引擎：SuperWhisper（上方内置模型与速度仅切回内置引擎时生效）").size(11.0).color(ACCENT));
+                    ui.label(RichText::new(if self.using_native() { "当前识别引擎：SuperWhisper 原生实验版 · 不启动 Python · 字幕分段/置信度尚未等价，建议先保留默认内置引擎" } else { "当前识别引擎：SuperWhisper（上方内置模型与速度仅切回内置引擎时生效）" }).size(11.0).color(ACCENT));
             } else if let Some(m) = self.selected_model() {
                 let status = if self.draft.model_ready() { RichText::new("已安装").color(GREEN) } else { RichText::new("尚未下载，点击“安装”获取").color(AMBER) };
                 ui.horizontal(|ui| { ui.label(RichText::new(format!("{}  ·  {}  ·  {}", m.id, if m.supports_japanese { "多语言" } else { "仅英文" }, updater::human_size(m.total_size))).size(11.0).color(SUB)); ui.label(status.size(11.0)); });
@@ -429,12 +430,14 @@ impl Studio {
             ui.set_width(ui.available_width());
             ui.label(RichText::new("Whisper").size(15.0).strong());
             egui::Grid::new("whisper-grid").num_columns(2).spacing([18.0, 10.0]).show(ui, |ui| {
-                ui.label(label("识别引擎")); egui::ComboBox::from_id_salt("recognition-engine").selected_text(if self.using_superwhisper() { "SuperWhisper · 完整增强 + turbo" } else { "内置 · Faster-Whisper-XXL" }).show_ui(ui, |ui| {
+                ui.label(label("识别引擎")); egui::ComboBox::from_id_salt("recognition-engine").selected_text(if self.using_native() { "SuperWhisper 原生实验 · 无 Python" } else if self.using_superwhisper() { "SuperWhisper · 完整增强 + turbo" } else { "内置 · Faster-Whisper-XXL" }).show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.draft.recognition_engine, "builtin".into(), "内置 · Faster-Whisper-XXL");
                     ui.selectable_value(&mut self.draft.recognition_engine, "superwhisper".into(), "SuperWhisper · 完整增强 + turbo");
+                    ui.selectable_value(&mut self.draft.recognition_engine, "superwhisper-native".into(), "SuperWhisper 原生实验 · 无 Python（分段未等价）");
                 }); ui.end_row();
                 if self.using_superwhisper() {
                     ui.label(label("参考程序目录")); ui.add(egui::TextEdit::singleline(&mut self.draft.superwhisper_dir).desired_width(340.0).hint_text("SuperWhisper 根目录")); ui.end_row();
+                    if self.using_native() { ui.label(label("原生运行时目录")); ui.add(egui::TextEdit::singleline(&mut self.draft.native_runtime_dir).desired_width(430.0).hint_text("留空使用 <程序目录>\\native")); ui.end_row(); }
                 } else {
                     ui.label(label("设备")); egui::ComboBox::from_id_salt("device").selected_text(if self.draft.device == "cuda" { "CUDA" } else { "CPU" }).show_ui(ui, |ui| { ui.selectable_value(&mut self.draft.device, "cuda".into(), "CUDA"); ui.selectable_value(&mut self.draft.device, "cpu".into(), "CPU"); }); ui.end_row();
                     ui.label(label("识别速度")); egui::ComboBox::from_id_salt("recognition-mode").selected_text(if self.draft.recognition_mode == "quality" { "稳定优先" } else { "高速（批处理）" }).show_ui(ui, |ui| {
@@ -448,10 +451,10 @@ impl Studio {
             if self.using_superwhisper() {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(if self.draft.superwhisper_ready() { "● 已检测到 SuperWhisper 便携 Python、CUDA、ClearVoice 与 large-v3-turbo" } else { "● 未找到完整 SuperWhisper 目录，请选择包含 app、runtime、models、checkpoints 的根目录" }).size(12.0).color(if self.draft.superwhisper_ready() { GREEN } else { RED }));
+                    ui.label(RichText::new(if self.using_native() { if self.draft.superwhisper_native_ready() { "● 原生 runner、Silero helper、FRCRN 模型与参考 CUDA 原生库已就绪（不检查/不启动 Python）" } else { "● 未找到原生 runner 或参考原生库/权重；请检查原生运行时目录与参考程序目录" } } else if self.draft.superwhisper_ready() { "● 已检测到 SuperWhisper 便携 Python、CUDA、ClearVoice 与 large-v3-turbo" } else { "● 未找到完整 SuperWhisper 目录，请选择包含 app、runtime、models、checkpoints 的根目录" }).size(12.0).color(if self.recognition_ready() { GREEN } else { RED }));
                     if !self.running { if ui.add(secondary("浏览目录")).clicked() { self.pick_superwhisper_dir(); } }
                 });
-                ui.label(RichText::new("完整使用参考程序自带组件：ClearVoice 语音增强 → Silero 双阈值 VAD → 漏检回扫 → large-v3-turbo/CUDA float16 逐区识别 → 词间停顿切句 → 幻觉过滤与去重。翻译仍由上方 DeepSeek 完成，不启动 Qwen 翻译服务。").size(11.0).color(SUB));
+                ui.label(RichText::new(if self.using_native() { "实验原生后端：Rust 调度 ClearVoice → Silero/VAD → large-v3-turbo CUDA → 切句/过滤 → SRT，不启动 Python。真实片段对照中当前分段数量与参考仍不等价，日志会输出各阶段耗时；翻译仍由 DeepSeek 完成，不启动 Qwen。默认内置引擎保持不变。" } else { "完整使用参考程序自带组件：ClearVoice 语音增强 → Silero 双阈值 VAD → 漏检回扫 → large-v3-turbo/CUDA float16 逐区识别 → 词间停顿切句 → 幻觉过滤与去重。翻译仍由上方 DeepSeek 完成，不启动 Qwen 翻译服务。" }).size(11.0).color(SUB));
             } else {
                 ui.add_space(4.0);
                 ui.label(label("模型"));
@@ -588,6 +591,18 @@ fn main() -> eframe::Result<()> {
         let _ = std::fs::write(log_path, lines.join("\n"));
         std::process::exit(if result.is_ok() { 0 } else { 1 });
     }
+    if let Some(pos) = args.iter().position(|a| a == "--native-test") {
+        let input = args.get(pos + 1).cloned().unwrap_or_default();
+        let log_path = args.get(pos + 2).cloned().unwrap_or_else(|| "jpai-native-log.txt".into());
+        let cfg = Config::load();
+        let work = std::env::var_os("JPAI_NATIVE_TEST_WORK").map(PathBuf::from).unwrap_or_else(|| config::app_dir().join("native-test")); let _ = std::fs::remove_dir_all(&work); let _ = std::fs::create_dir_all(&work);
+        let (tx, rx) = mpsc::channel::<JobUpdate>();
+        let result = core::transcribe_superwhisper_native(&cfg, Path::new(&input), &work, &AtomicBool::new(false), &Mutex::new(None), &tx);
+        let mut lines: Vec<String> = rx.try_iter().map(|u| format!("{:5.3} [{}] {}", u.progress, u.kind, u.message)).collect();
+        lines.push(format!("RESULT {:?}", result));
+        let _ = std::fs::write(log_path, lines.join("\n"));
+        std::process::exit(if result.is_ok() { 0 } else { 1 });
+    }
     let options = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_inner_size([980.0, 760.0]).with_min_inner_size([860.0, 620.0]).with_title("JpAi 字幕工坊"), ..Default::default() };
     eframe::run_native("JpAi Studio", options, Box::new(|cc| Ok(Box::new(Studio::new(cc)))))
 }
@@ -610,6 +625,6 @@ mod tests {
     }
     #[test]
     fn version_and_hashes() {
-        assert_eq!(config::VERSION, "2.5.1"); assert_eq!(core::sha256(b"abc").len(), 64); assert!(updater::human_size(1073741824).contains("GB"));
+        assert_eq!(config::VERSION, "2.6.0"); assert_eq!(core::sha256(b"abc").len(), 64); assert!(updater::human_size(1073741824).contains("GB"));
     }
 }

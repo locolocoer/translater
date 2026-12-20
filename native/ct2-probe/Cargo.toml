@@ -1,0 +1,11 @@
+[package]
+name = "ct2-probe"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ct2rs = { version = "=0.12.0", default-features = false, features = ["whisper", "system", "cuda-dynamic-loading"] }
+anyhow = "1"
+
+[patch.crates-io]
+ct2rs-sys = { path = "../ct2rs-sys-system" }

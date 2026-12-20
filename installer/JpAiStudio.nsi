@@ -1,4 +1,5 @@
 ﻿Unicode true
+SetCompressor /SOLID lzma
 RequestExecutionLevel user
 Name "JpAi Studio"
 OutFile "${OUT_FILE}"
@@ -23,6 +24,10 @@ InstallDirRegKey HKCU "Software\JpAiStudio" "InstallDir"
 Section "JpAi Studio"
   SetOutPath "$INSTDIR"
   File "${SOURCE_EXE}"
+  ; Experimental native Rust engine payloads. They are not required by the default built-in engine.
+  SetOutPath "$INSTDIR\native"
+  File /r "${SOURCE_NATIVE}\*.*"
+  SetOutPath "$INSTDIR"
   FileOpen $0 "$INSTDIR\paths.ini" w
   FileWriteUTF16LE /BOM $0 "engine_dir=$INSTDIR\engine$\r$\n"
   FileWriteUTF16LE $0 "models_dir=$INSTDIR\model$\r$\n"
@@ -45,6 +50,10 @@ Section "Uninstall"
   RMDir "$SMPROGRAMS\JpAi Studio"
   Delete "$DESKTOP\JpAi Studio.lnk"
   Delete "$INSTDIR\JpAiStudio.exe"
+  Delete "$INSTDIR\native\frcrn_traced.pt"
+  Delete "$INSTDIR\native\jpai-native-runner.exe"
+  Delete "$INSTDIR\native\jpai-silero-helper.exe"
+  RMDir "$INSTDIR\native"
   Delete "$INSTDIR\paths.ini"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
