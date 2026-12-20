@@ -191,6 +191,28 @@ pub fn install_dependencies<F: FnMut(String,f32)>(cfg: &Config, alias: &str, man
     progress("组件安装完成".into(),1.0);Ok(())
 }
 
+const NATIVE_RUNTIME_FILES: [(&str, u64, &str); 3] = [
+    ("jpai-native-runner.exe", 7_291_904, "14a0ed976bc426bed49884b18b77a02a113c4366daa43fea963a1066fc275838"),
+    ("jpai-silero-helper.exe", 24_374_272, "7adcc2042b03ddabcee6813d38e076f624602d417c5ab7f64c688b90dc79cad7"),
+    ("frcrn_traced.pt", 59_939_160, "52d276ef13b7cd70f13445cf36a815290e13e17d56ffb9b53ea399ee7cbbbe1e"),
+];
+
+/// Fetch the native runner, Silero helper and FRCRN model weights on demand.
+/// These are versioned, hash-pinned payloads, not the huge reference model weights.
+pub fn install_native_runtime<F: FnMut(String, f32)>(dest: &Path, cancel: &AtomicBool, mut progress: F) -> Result<(), String> {
+    let total: u64 = NATIVE_RUNTIME_FILES.iter().map(|x| x.1).sum();
+    let mut completed = 0u64;
+    for (name, size, sha) in NATIVE_RUNTIME_FILES {
+        let urls = vec![format!("{OSS_BASE}/native/v1/{name}"), format!("https://github.com/{REPO}/releases/download/native-runtime-v1/{name}")];
+        download(&urls, &dest.join(name), size, sha, cancel, &mut |done, _, state| {
+            progress(format!("原生运行时 · {name} · {state}"), (completed + done.min(size)) as f32 / total as f32);
+        })?;
+        completed += size;
+        progress(format!("原生运行时已校验 {name}"), completed as f32 / total as f32);
+    }
+    Ok(())
+}
+
 pub fn app_url(rel:&str)->String{format!("{OSS_BASE}/{rel}")}
 pub fn _touch_version()->&'static str{VERSION}
 

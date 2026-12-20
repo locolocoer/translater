@@ -135,17 +135,22 @@ impl Config {
             && r.join("runtime").join("cuda").is_dir()
     }
     pub fn native_runtime_dir(&self) -> PathBuf {
-        if self.native_runtime_dir.trim().is_empty() { install_root().join("native") } else { PathBuf::from(self.native_runtime_dir.trim()) }
+        if !self.native_runtime_dir.trim().is_empty() { return PathBuf::from(self.native_runtime_dir.trim()); }
+        let bundled = install_root().join("native");
+        // v2.6.0 installers already carry the payloads here. Older auto-updated
+        // single EXEs do not, so use a writable per-user cache for on-demand download.
+        if bundled.join("jpai-native-runner.exe").is_file() && bundled.join("jpai-silero-helper.exe").is_file() && bundled.join("frcrn_traced.pt").is_file() { bundled } else { app_dir().join("native-runtime").join("v1") }
     }
     pub fn native_runner(&self) -> PathBuf { self.native_runtime_dir().join("jpai-native-runner.exe") }
     pub fn native_silero_helper(&self) -> PathBuf { self.native_runtime_dir().join("jpai-silero-helper.exe") }
     pub fn native_frcrn_model(&self) -> PathBuf { self.native_runtime_dir().join("frcrn_traced.pt") }
+    pub fn native_runtime_assets_ready(&self) -> bool { self.native_runner().is_file() && self.native_silero_helper().is_file() && self.native_frcrn_model().is_file() }
     /// Native engine uses only DLL weights/assets from the reference; no Python executable or bridge script.
     pub fn superwhisper_native_ready(&self) -> bool {
         let r = self.superwhisper_root();
         let torch = r.join("runtime").join("python").join("Lib").join("site-packages").join("torch");
         let ct2 = r.join("runtime").join("python").join("Lib").join("site-packages").join("ctranslate2");
-        self.native_runner().is_file() && self.native_silero_helper().is_file() && self.native_frcrn_model().is_file()
+        self.native_runtime_assets_ready()
             && torch.join("lib").join("torch_cuda.dll").is_file() && ct2.join("ctranslate2.dll").is_file()
             && r.join("runtime").join("cuda").is_dir()
             && r.join("models").join("whisper").join("large-v3-turbo").join("model.bin").is_file()

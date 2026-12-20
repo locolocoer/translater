@@ -454,3 +454,24 @@ target because the bundled runtime's numpy is 1.26.
   SuperWhisper reference (6/305 vs 4/279 on the test clip), no full local
   Qwen translation rewrite, no new long-form VRAM benchmark, and no claim
   “perfect”. Existing default engine/DeepSeek features retained.
+
+## 13. On-demand native runtime provisioning (v2.6.1)
+
+- v2.6.0 only bundled payloads in the full installer; an auto-updated old EXE
+  had no `native` directory and selecting the native engine showed not-ready
+  without downloading. This was a product oversight.
+- Empty `native_runtime_dir` now prefers an existing complete `<install>\native`
+  payload, otherwise uses writable `%LOCALAPPDATA%\JpAiStudio\native-runtime\v1`.
+- Startup with the native engine already selected, or selecting it in settings,
+  starts `updater::install_native_runtime` in the background. Settings shows
+  progress/cancel/retry; Start automatically provisions if still missing.
+- Three OSS-first (GitHub fallback) downloads: native runner (7,291,904),
+  Silero native helper (24,374,272), FRCRN TorchScript weights (59,939,160),
+  total 91,605,336 bytes. Existing correct files are skipped; `.part` resume,
+  size/SHA-256 checks and atomic replacement are shared with the updater.
+- Actual empty-directory downloader test: exit 0, 6.9 seconds, every hash matches
+  the release assets. No user running app was terminated during this check.
+- Scope: auto-provisions OUR native runner/helper/FRCRN weights only. Reference
+  SuperWhisper CUDA/CTranslate2 libraries and its large-v3-turbo weights still
+  come from the configured SuperWhisper root; the completed UI message tells
+  the user if those are still missing.

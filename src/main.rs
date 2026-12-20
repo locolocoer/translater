@@ -38,6 +38,7 @@ enum Bg {
     UpdateCheck(Result<Option<UpdateOffer>, String>),
     UpdateProgress(u64, u64, String), UpdateReady(Result<PathBuf, String>),
     DepsLoaded(Result<serde_json::Value, String>), DepsProgress(String, f32), DepsDone(Result<(), String>),
+    NativeProgress(String, f32), NativeDone(Result<(), String>),
 }
 
 struct Studio {
@@ -49,7 +50,7 @@ struct Studio {
     update_busy: bool, update_progress: f32, update_status: String, update_cancel: Option<Arc<AtomicBool>>, auto_checked: bool,
     show_deps: bool, deps_manifest: Option<serde_json::Value>, deps_busy: bool, deps_loading: bool,
     deps_status: String, deps_progress: f32, deps_cancel: Option<Arc<AtomicBool>>, saved_note: String,
-    job_log: String,
+    job_log: String, native_dl_busy: bool, native_dl_attempted: bool, native_dl_status: String, native_dl_progress: f32, native_dl_cancel: Option<Arc<AtomicBool>>,
 }
 
 fn font_setup(ctx: &egui::Context) {
@@ -97,7 +98,8 @@ impl Studio {
             result: None, cancel: Arc::new(AtomicBool::new(false)), child_pid: Arc::new(Mutex::new(None)), tx, rx, job_rx: None, ctx: Some(cc.egui_ctx.clone()),
             update_checking: false, update_note: String::new(), offer: None, show_update: false, update_busy: false, update_progress: 0.0,
             update_status: String::new(), update_cancel: None, auto_checked: false, show_deps: false, deps_manifest: None, deps_busy: false,
-            deps_loading: false, deps_status: String::new(), deps_progress: 0.0, deps_cancel: None, saved_note: String::new(), job_log: String::new() }
+            deps_loading: false, deps_status: String::new(), deps_progress: 0.0, deps_cancel: None, saved_note: String::new(), job_log: String::new(),
+            native_dl_busy: false, native_dl_attempted: false, native_dl_status: String::new(), native_dl_progress: 0.0, native_dl_cancel: None }
     }
     fn model_alias(&self) -> String { self.draft.whisper_model.clone() }
     fn selected_model(&self) -> Option<CatalogModel> { updater::catalog().into_iter().find(|m| m.alias() == self.draft.whisper_model) }
@@ -145,6 +147,18 @@ impl Studio {
             let _ = tx.send(Bg::DepsDone(r)); ctx.request_repaint();
         });
     }
+    fn start_native_runtime_download(&mut self) {
+        if self.native_dl_busy || self.draft.native_runtime_assets_ready() { return; }
+        let dest = self.draft.native_runtime_dir();
+        if let Err(e) = std::fs::create_dir_all(&dest) { self.native_dl_status = format!("无法创建原生运行时目录 {}：{e}", dest.display()); return; }
+        self.native_dl_busy = true; self.native_dl_attempted = true; self.native_dl_progress = 0.0; self.native_dl_status = "正在获取原生运行时（runner、Silero、FRCRN 权重）…".into();
+        let cancel = Arc::new(AtomicBool::new(false)); self.native_dl_cancel = Some(cancel.clone());
+        let tx = self.tx.clone(); let ctx = self.ctx.clone().unwrap();
+        thread::spawn(move || {
+            let r = updater::install_native_runtime(&dest, &cancel, |msg, p| { let _ = tx.send(Bg::NativeProgress(msg, p)); ctx.request_repaint(); });
+            let _ = tx.send(Bg::NativeDone(r)); ctx.request_repaint();
+        });
+    }
     fn pick_video(&self) {
         let tx = self.tx.clone(); let ctx = self.ctx.clone().unwrap();
         thread::spawn(move || {
@@ -166,6 +180,12 @@ impl Studio {
     }
     fn start_job(&mut self) {
         if self.running { return; }
+        if self.using_native() && !self.draft.native_runtime_assets_ready() {
+            self.native_dl_attempted = false;
+            self.start_native_runtime_download();
+            self.error = Some("正在自动下载并校验原生运行时，完成后请再次开始；若失败请查看设置页提示。".into());
+            return;
+        }
         let Some(input) = self.input.clone() else { self.error = Some("请选择视频或字幕".into()); return; };
         if self.needs_deps() { self.error = Some("请先安装缺少的识别组件".into()); self.load_deps(); return; }
         if self.api_key.trim().is_empty() { self.error = Some("请先在设置中填写 DeepSeek API Key".into()); return; }
@@ -223,6 +243,15 @@ impl Studio {
                     self.deps_busy = false;
                     match r { Ok(()) => { self.deps_progress = 1.0; self.deps_status = "安装完成".into(); self.deps_manifest = None; self.show_deps = false; self.draft = Config { engine_dir: self.draft.engine_dir.clone(), models_dir: self.draft.models_dir.clone(), ..self.draft.clone() }; self.save_config(); },
                         Err(e) if e == "已取消" => self.deps_status = "已取消".into(), Err(e) => self.deps_status = format!("安装失败：{e}") }
+                }
+                Bg::NativeProgress(msg, p) => { self.native_dl_progress = p.clamp(0.0, 1.0); self.native_dl_status = msg; }
+                Bg::NativeDone(r) => {
+                    self.native_dl_busy = false; self.native_dl_cancel = None;
+                    match r {
+                        Ok(()) => { self.native_dl_progress = 1.0; self.native_dl_status = if self.draft.superwhisper_native_ready() { "原生运行时、权重与参考原生库已就绪".into() } else { "原生运行时与 FRCRN 权重已下载校验；仍需设置中的 SuperWhisper 参考目录提供 CUDA 原生库和 large-v3-turbo 权重".into() }; }
+                        Err(e) if e == "已取消" => self.native_dl_status = "原生运行时下载已取消".into(),
+                        Err(e) => self.native_dl_status = format!("原生运行时自动下载失败：{e}"),
+                    }
                 }
             }
         }
@@ -430,11 +459,13 @@ impl Studio {
             ui.set_width(ui.available_width());
             ui.label(RichText::new("Whisper").size(15.0).strong());
             egui::Grid::new("whisper-grid").num_columns(2).spacing([18.0, 10.0]).show(ui, |ui| {
-                ui.label(label("识别引擎")); egui::ComboBox::from_id_salt("recognition-engine").selected_text(if self.using_native() { "SuperWhisper 原生实验 · 无 Python" } else if self.using_superwhisper() { "SuperWhisper · 完整增强 + turbo" } else { "内置 · Faster-Whisper-XXL" }).show_ui(ui, |ui| {
+                ui.label(label("识别引擎")); let mut chose_native = false;
+                egui::ComboBox::from_id_salt("recognition-engine").selected_text(if self.using_native() { "SuperWhisper 原生实验 · 无 Python" } else if self.using_superwhisper() { "SuperWhisper · 完整增强 + turbo" } else { "内置 · Faster-Whisper-XXL" }).show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.draft.recognition_engine, "builtin".into(), "内置 · Faster-Whisper-XXL");
                     ui.selectable_value(&mut self.draft.recognition_engine, "superwhisper".into(), "SuperWhisper · 完整增强 + turbo");
-                    ui.selectable_value(&mut self.draft.recognition_engine, "superwhisper-native".into(), "SuperWhisper 原生实验 · 无 Python（分段未等价）");
+                    if ui.selectable_value(&mut self.draft.recognition_engine, "superwhisper-native".into(), "SuperWhisper 原生实验 · 无 Python（分段未等价）").clicked() { chose_native = true; }
                 }); ui.end_row();
+                if chose_native { self.native_dl_attempted = false; self.start_native_runtime_download(); }
                 if self.using_superwhisper() {
                     ui.label(label("参考程序目录")); ui.add(egui::TextEdit::singleline(&mut self.draft.superwhisper_dir).desired_width(340.0).hint_text("SuperWhisper 根目录")); ui.end_row();
                     if self.using_native() { ui.label(label("原生运行时目录")); ui.add(egui::TextEdit::singleline(&mut self.draft.native_runtime_dir).desired_width(430.0).hint_text("留空使用 <程序目录>\\native")); ui.end_row(); }
@@ -454,6 +485,19 @@ impl Studio {
                     ui.label(RichText::new(if self.using_native() { if self.draft.superwhisper_native_ready() { "● 原生 runner、Silero helper、FRCRN 模型与参考 CUDA 原生库已就绪（不检查/不启动 Python）" } else { "● 未找到原生 runner 或参考原生库/权重；请检查原生运行时目录与参考程序目录" } } else if self.draft.superwhisper_ready() { "● 已检测到 SuperWhisper 便携 Python、CUDA、ClearVoice 与 large-v3-turbo" } else { "● 未找到完整 SuperWhisper 目录，请选择包含 app、runtime、models、checkpoints 的根目录" }).size(12.0).color(if self.recognition_ready() { GREEN } else { RED }));
                     if !self.running { if ui.add(secondary("浏览目录")).clicked() { self.pick_superwhisper_dir(); } }
                 });
+                if self.using_native() {
+                    if self.native_dl_busy {
+                        ui.add(egui::ProgressBar::new(self.native_dl_progress).fill(ACCENT));
+                        ui.label(RichText::new(&self.native_dl_status).size(11.0).color(ACCENT));
+                        if ui.add(secondary("取消下载")).clicked() { if let Some(c) = &self.native_dl_cancel { c.store(true, Ordering::Relaxed); } }
+                    } else if !self.draft.native_runtime_assets_ready() {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("缺少原生运行时或 FRCRN 权重，可自动下载并校验（约 92 MB）").size(11.0).color(AMBER));
+                            if ui.add(secondary("立即下载")).clicked() { self.native_dl_attempted = true; self.start_native_runtime_download(); }
+                        });
+                    }
+                    if !self.native_dl_status.is_empty() && !self.native_dl_busy { ui.label(RichText::new(&self.native_dl_status).size(11.0).color(if self.draft.native_runtime_assets_ready() { GREEN } else { RED })); }
+                }
                 ui.label(RichText::new(if self.using_native() { "实验原生后端：Rust 调度 ClearVoice → Silero/VAD → large-v3-turbo CUDA → 切句/过滤 → SRT，不启动 Python。真实片段对照中当前分段数量与参考仍不等价，日志会输出各阶段耗时；翻译仍由 DeepSeek 完成，不启动 Qwen。默认内置引擎保持不变。" } else { "完整使用参考程序自带组件：ClearVoice 语音增强 → Silero 双阈值 VAD → 漏检回扫 → large-v3-turbo/CUDA float16 逐区识别 → 词间停顿切句 → 幻觉过滤与去重。翻译仍由上方 DeepSeek 完成，不启动 Qwen 翻译服务。" }).size(11.0).color(SUB));
             } else {
                 ui.add_space(4.0);
@@ -525,6 +569,9 @@ impl eframe::App for Studio {
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = root.ctx().clone();
         self.handle_bg(&ctx);
+        if self.using_native() && !self.draft.native_runtime_assets_ready() && !self.native_dl_busy && !self.native_dl_attempted {
+            self.start_native_runtime_download();
+        }
         self.sidebar(root);
         egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::symmetric(30, 24))).show(root, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -537,7 +584,7 @@ impl eframe::App for Studio {
             });
         });
         self.modals(&ctx);
-        if self.running || self.deps_busy || self.update_busy || self.update_checking || self.deps_loading { self.schedule_repaint(&ctx); }
+        if self.running || self.deps_busy || self.update_busy || self.update_checking || self.deps_loading || self.native_dl_busy { self.schedule_repaint(&ctx); }
     }
 }
 
@@ -603,6 +650,15 @@ fn main() -> eframe::Result<()> {
         let _ = std::fs::write(log_path, lines.join("\n"));
         std::process::exit(if result.is_ok() { 0 } else { 1 });
     }
+    if let Some(pos) = args.iter().position(|a| a == "--native-provision-test") {
+        let dest = PathBuf::from(args.get(pos + 1).cloned().unwrap_or_default());
+        let log_path = args.get(pos + 2).cloned().unwrap_or_else(|| "jpai-native-provision.txt".into());
+        let lines = std::sync::Mutex::new(Vec::<String>::new());
+        let result = updater::install_native_runtime(&dest, &AtomicBool::new(false), |msg, p| { lines.lock().unwrap().push(format!("{p:.3} {msg}")); });
+        lines.lock().unwrap().push(format!("RESULT {:?}", result));
+        let _ = std::fs::write(log_path, lines.lock().unwrap().join("\n"));
+        std::process::exit(if result.is_ok() { 0 } else { 1 });
+    }
     let options = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_inner_size([980.0, 760.0]).with_min_inner_size([860.0, 620.0]).with_title("JpAi 字幕工坊"), ..Default::default() };
     eframe::run_native("JpAi Studio", options, Box::new(|cc| Ok(Box::new(Studio::new(cc)))))
 }
@@ -625,6 +681,6 @@ mod tests {
     }
     #[test]
     fn version_and_hashes() {
-        assert_eq!(config::VERSION, "2.6.0"); assert_eq!(core::sha256(b"abc").len(), 64); assert!(updater::human_size(1073741824).contains("GB"));
+        assert_eq!(config::VERSION, "2.6.1"); assert_eq!(core::sha256(b"abc").len(), 64); assert!(updater::human_size(1073741824).contains("GB"));
     }
 }
