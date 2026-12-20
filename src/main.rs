@@ -429,9 +429,9 @@ impl Studio {
             ui.set_width(ui.available_width());
             ui.label(RichText::new("Whisper").size(15.0).strong());
             egui::Grid::new("whisper-grid").num_columns(2).spacing([18.0, 10.0]).show(ui, |ui| {
-                ui.label(label("识别引擎")); egui::ComboBox::from_id_salt("recognition-engine").selected_text(if self.using_superwhisper() { "SuperWhisper · 双 VAD + turbo" } else { "内置 · Faster-Whisper-XXL" }).show_ui(ui, |ui| {
+                ui.label(label("识别引擎")); egui::ComboBox::from_id_salt("recognition-engine").selected_text(if self.using_superwhisper() { "SuperWhisper · 完整增强 + turbo" } else { "内置 · Faster-Whisper-XXL" }).show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.draft.recognition_engine, "builtin".into(), "内置 · Faster-Whisper-XXL");
-                    ui.selectable_value(&mut self.draft.recognition_engine, "superwhisper".into(), "SuperWhisper · 双 VAD + turbo");
+                    ui.selectable_value(&mut self.draft.recognition_engine, "superwhisper".into(), "SuperWhisper · 完整增强 + turbo");
                 }); ui.end_row();
                 if self.using_superwhisper() {
                     ui.label(label("参考程序目录")); ui.add(egui::TextEdit::singleline(&mut self.draft.superwhisper_dir).desired_width(340.0).hint_text("SuperWhisper 根目录")); ui.end_row();
@@ -448,10 +448,10 @@ impl Studio {
             if self.using_superwhisper() {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(if self.draft.superwhisper_ready() { "● 已检测到 SuperWhisper 便携 Python、CUDA、参考流程与 large-v3-turbo" } else { "● 未找到完整 SuperWhisper 目录，请选择包含 app、runtime、models、checkpoints 的根目录" }).size(12.0).color(if self.draft.superwhisper_ready() { GREEN } else { RED }));
+                    ui.label(RichText::new(if self.draft.superwhisper_ready() { "● 已检测到 SuperWhisper 便携 Python、CUDA、ClearVoice 与 large-v3-turbo" } else { "● 未找到完整 SuperWhisper 目录，请选择包含 app、runtime、models、checkpoints 的根目录" }).size(12.0).color(if self.draft.superwhisper_ready() { GREEN } else { RED }));
                     if !self.running { if ui.add(secondary("浏览目录")).clicked() { self.pick_superwhisper_dir(); } }
                 });
-                ui.label(RichText::new("使用参考程序自带 large-v3-turbo / CUDA float16：Silero 双阈值 VAD → 漏检回扫 → 逐区识别 → 词间停顿切句 → 幻觉过滤与去重。ClearVoice 预增强在 Rust 子进程中初始化会卡住，已跳过，其余 ASR 流程保留；翻译仍由上方 DeepSeek 完成，不启动 Qwen 翻译服务。").size(11.0).color(SUB));
+                ui.label(RichText::new("完整使用参考程序自带组件：ClearVoice 语音增强 → Silero 双阈值 VAD → 漏检回扫 → large-v3-turbo/CUDA float16 逐区识别 → 词间停顿切句 → 幻觉过滤与去重。翻译仍由上方 DeepSeek 完成，不启动 Qwen 翻译服务。").size(11.0).color(SUB));
             } else {
                 ui.add_space(4.0);
                 ui.label(label("模型"));
@@ -610,6 +610,6 @@ mod tests {
     }
     #[test]
     fn version_and_hashes() {
-        assert_eq!(config::VERSION, "2.5.0"); assert_eq!(core::sha256(b"abc").len(), 64); assert!(updater::human_size(1073741824).contains("GB"));
+        assert_eq!(config::VERSION, "2.5.1"); assert_eq!(core::sha256(b"abc").len(), 64); assert!(updater::human_size(1073741824).contains("GB"));
     }
 }

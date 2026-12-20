@@ -1,5 +1,11 @@
 # 更新记录
 
+## [2.5.1] - 2026-12-20
+
+- **恢复完整 ClearVoice 预增强，不再跳过**。根因不是 ClearVoice 与 Rust 不兼容，而是 ClearVoice→Librosa→Numba 导入时在默认源码缓存目录创建临时文件反复重试，占满 CPU。通过给外部识别子进程设置任务内可写的 `NUMBA_CACHE_DIR` 解决。
+- 2.5.1 的 SuperWhisper 引擎完整执行：ClearVoice FRCRN 增强 → Silero 双阈值 VAD → 漏检回扫 → large-v3-turbo/CUDA float16 逐区识别 → 词间停顿切句 → 幻觉过滤与去重 → Rust DeepSeek 翻译。
+- 12 秒真实片段回归：Rust 桥接完整流程约 21.6 秒；ClearVoice 对 1 个分块增强 1.4 秒；Whisper加载1.76秒；最终4条字幕。2.5.0 中跳过增强的说明已被本版取代。
+
 ## [2.5.0] - 2026-12-19
 
 ### 可选 SuperWhisper ASR 引擎（ClearVoice 预增强暂时跳过）

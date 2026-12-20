@@ -408,7 +408,7 @@ fn handle_super_line(s: &str, total: &mut f64, tx: &Sender<JobUpdate>) {
             if let (Ok(a), Ok(b)) = (a.trim().parse::<u32>(), b.trim().parse::<u32>()) {
                 if b > 0 { stage(tx, format!("SuperWhisper · ClearVoice 增强 {a}/{b}"), 0.04 + 0.05 * a as f32 / b as f32); }
             }
-        }
+        } else if v.starts_with("Done in") { log(tx, format!("SuperWhisper · ClearVoice {v}")); }
     } else if s.contains("Silero dual-pass VAD") { stage(tx, "SuperWhisper · Silero 双阈值 VAD 与漏检回扫…", 0.09); }
     else if s.contains("Loading Whisper") { stage(tx, "SuperWhisper · 加载 large-v3-turbo（CUDA float16）…", 0.11); log(tx, "SuperWhisper：加载 large-v3-turbo / CUDA float16".to_string()); }
     else if let Some((idx, n, end)) = parse_super_region(s, "[VAD ") {
@@ -454,11 +454,9 @@ pub(crate) fn transcribe_superwhisper(cfg: &Config, input: &Path, work: &Path, c
     let log_path = work.join("superwhisper.stderr.log");
     let stdout_path = work.join("superwhisper.stdout.log");
     let _ = fs::File::create(&log_path); let _ = fs::File::create(&stdout_path);
-    // A direct Rust CreateProcess child makes the reference's native Torch/
-    // ClearVoice initialization spin on this Windows setup. Launching it via
-    // the same kind of hidden PowerShell process used by the proven launcher
-    // works, so keep this thin bridge: PowerShell starts a tiny Python shim
-    // which redirects real stdout/stderr to files for live Rust polling.
+    // A hidden PowerShell launcher starts a tiny Python shim which receives
+    // Unicode paths through JSON and redirects real stdout/stderr to files for
+    // live Rust polling. This avoids PowerShell 5 non-ASCII argument mangling.
     let wrapper = work.join("superwhisper_bridge.py");
     let paths_file = work.join("superwhisper_paths.json");
     let paths_json = serde_json::json!({"stdout":stdout_path,"stderr":log_path,"script":script,"input":input,"root":root,"app":root.join("app")});
@@ -483,15 +481,13 @@ sw_out = Path(here) / 'sw_out'
 sw_out.mkdir(exist_ok=True)
 sw_pipeline.OUTPUT_DIR = sw_out
 sw_subtitle.OUTPUT_DIR = sw_out
-# ClearVoice's native Torch initialization stalls only when launched from this
-# Windows GUI parent. Keep every other reference stage; use the decoded audio
-# directly for the proven Silero dual-threshold VAD path.
-sw_pipeline.enhance_audio_for_vad = lambda audio: audio
 sys.argv = [script, input_path]
 runpy.run_path(script, run_name='__main__')
 "#;
     fs::write(&wrapper, wrapper_text).map_err(|e| format!("无法写入 SuperWhisper 桥接脚本：{e}"))?;
     let launcher = work.join("superwhisper_launch.ps1");
+    let numba_cache = work.join("numba-cache");
+    let _ = fs::create_dir_all(&numba_cache);
     // PowerShell 5 mangles non-ASCII -File arguments. Keep the .ps1 itself
     // UTF-8 BOM and hard-code paths there; Python reads Unicode paths from JSON.
     let psq = |p: &Path| p.to_string_lossy().replace('\'', "''");
@@ -502,16 +498,16 @@ runpy.run_path(script, run_name='__main__')
         .env("PATH", path).env("CUDA_PATH", &cuda_dir).env("HF_HOME", &hf_home)
         .env("HF_HUB_CACHE", hf_home.join("hub")).env("HF_HUB_OFFLINE", "1").env("TRANSFORMERS_OFFLINE", "1")
         .env("HF_HUB_DISABLE_XET", "1").env("PYTHONUNBUFFERED", "1").env("PYTHONIOENCODING", "utf-8").env("PYTHONFAULTHANDLER", "1")
+        .env("NUMBA_CACHE_DIR", &numba_cache)
         .env_remove("CUDA_MODULE_LOADING").env_remove("CARGO_HOME").env_remove("CARGO_TARGET_DIR").env_remove("RUSTUP_HOME")
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(0x08000000);
-    log(tx, "识别引擎：SuperWhisper（Silero 双阈值 VAD · 漏检回扫 · large-v3-turbo；ClearVoice 增强已跳过）".to_string());
+    log(tx, "识别引擎：SuperWhisper（ClearVoice 增强 · Silero 双阈值 VAD · 漏检回扫 · large-v3-turbo）".to_string());
     stage(tx, "SuperWhisper · 正在启动并解码音频…", 0.03);
     let mut child = cmd.spawn().map_err(|e| format!("无法启动 SuperWhisper Python：{e}"))?;
     *child_pid.lock().unwrap() = Some(child.id());
     let mut total = 0.0f64;
-    // Redirect to a real file and tail it. Piping stdout through Rust while the
-    // reference loads Torch/ClearVoice was unreliable on Windows; a file mirrors
-    // the reference launcher's proven environment and still gives live logs.
+    // Redirect to a real file and tail it, so long Torch/ClearVoice startup
+    // cannot block on an unread stdout pipe.
     let mut offset = 0u64;
     let mut pending = Vec::new();
     let status = loop {
