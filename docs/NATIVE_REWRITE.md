@@ -475,3 +475,23 @@ target because the bundled runtime's numpy is 1.26.
   SuperWhisper CUDA/CTranslate2 libraries and its large-v3-turbo weights still
   come from the configured SuperWhisper root; the completed UI message tells
   the user if those are still missing.
+
+## 14. Chinese-only output no longer leaves a visible Japanese sidecar (v2.6.2)
+
+- Reported behavior: selecting Chinese still saved Japanese subtitles beside
+  the video. Root cause was not recognition language: `run_job` deliberately
+  copied the recognized Japanese source to `video.ja.srt` for future reuse,
+  unconditionally and before translating. Chinese `.zh.srt` was a separate
+  output; the extra Japanese file could be picked by a player or mistaken for
+  the result.
+- New generated Japanese sources go only to
+  `%LOCALAPPDATA%\JpAiStudio\source-cache\<key>.ja.srt`, keyed by input path,
+  size and modification time. Existing external `.ja.srt` sources remain
+  reusable. After successful target output, a legacy visible sidecar is moved
+  out only if its bytes equal the saved cache; arbitrary differing subtitles
+  are never deleted.
+- Real `run_job` with a local mock DeepSeek endpoint (no real API spending):
+  reused legacy fixture produced only `sample.zh.srt` (317 bytes, six Chinese
+  test cues), removed visible legacy copy, one private cache file; fresh run
+  with actual native recognition took 7.28s, produced only `fresh.zh.srt`
+  (317 bytes) plus one private cache file and no `.ja.srt` beside video.

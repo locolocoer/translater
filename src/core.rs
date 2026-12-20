@@ -637,6 +637,13 @@ fn sidecar_for(input: &Path) -> Option<PathBuf> {
     let p = input.parent()?.join(format!("{}.ja.srt", stem));
     if p.is_file() { Some(p) } else { None }
 }
+fn source_cache_for(input: &Path) -> Option<PathBuf> {
+    if input.extension().map(|x| x.eq_ignore_ascii_case("srt")).unwrap_or(false) { return None; }
+    let meta = fs::metadata(input).ok()?;
+    let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    let key = format!("{}\0{}\0{}", input.to_string_lossy(), meta.len(), modified);
+    Some(app_dir().join("source-cache").join(format!("{}.ja.srt", sha256(key.as_bytes()))))
+}
 
 pub fn run_job(input: PathBuf, cfg: Config, key: String, reuse: bool, cancel: Arc<AtomicBool>, child_pid: Arc<Mutex<Option<u32>>>, tx: Sender<JobUpdate>) -> Result<JobResult, String> {
     let started = Instant::now();
@@ -657,13 +664,16 @@ pub fn run_job(input: PathBuf, cfg: Config, key: String, reuse: bool, cancel: Ar
     let work = temp_root.join(format!("job-{}", std::process::id()));
     let _ = fs::remove_dir_all(&work); fs::create_dir_all(&work).map_err(|e| e.to_string())?;
     let direct_srt = input.extension().map(|x| x.eq_ignore_ascii_case("srt")).unwrap_or(false);
+    let legacy_sidecar = if direct_srt { None } else { sidecar_for(&input) };
+    let source_cache = if direct_srt { None } else { source_cache_for(&input) };
+    let reusable_source = legacy_sidecar.clone().or_else(|| source_cache.clone().filter(|p| p.is_file()));
     let mut reused = false;
     let srt_path: PathBuf;
     if direct_srt {
         srt_path = input.clone(); reused = true;
         stage(&tx, "读取字幕", 0.20);
-    } else if reuse && sidecar_for(&input).is_some() {
-        let p = sidecar_for(&input).unwrap();
+    } else if reuse && reusable_source.is_some() {
+        let p = reusable_source.unwrap();
         let old = parse_srt(&String::from_utf8_lossy(&fs::read(&p).map_err(|e| e.to_string())?));
         if !old.is_empty() && !coarse_subtitles(&old) { srt_path = p; reused = true; stage(&tx, "复用日语字幕", 0.22); log(&tx, "已有日语字幕分句足够短，直接复用。"); }
         else {
@@ -679,13 +689,14 @@ pub fn run_job(input: PathBuf, cfg: Config, key: String, reuse: bool, cancel: Ar
     let cues = parse_srt(&raw_text);
     if cues.is_empty() { return Err("字幕文件为空或格式无效".into()); }
     log(&tx, format!("字幕解析完成：共 {} 条。", cues.len()));
-    // Save ASR output beside the video, backing up an older sidecar.
-    if !direct_srt {
-        let target = sidecar_for(&input).unwrap_or_else(|| input.parent().unwrap().join(format!("{}.ja.srt", input.file_stem().unwrap().to_string_lossy())));
-        if srt_path != target {
-            if target.exists() { let _ = fs::rename(&target, target.with_extension(format!("srt.bak-{}", chrono_stamp()))); }
-            fs::copy(&srt_path, &target).map_err(|e| format!("保存日语字幕失败：{e}"))?;
+    // Keep the recognized Japanese source in a private, reusable application cache.
+    // Never add a visible .ja.srt beside the video: the user only chose zh/bilingual output.
+    if let Some(cache) = &source_cache {
+        if srt_path != *cache {
+            if let Some(parent) = cache.parent() { fs::create_dir_all(parent).map_err(|e| format!("创建日语原稿缓存目录失败：{e}"))?; }
+            fs::copy(&srt_path, cache).map_err(|e| format!("保存日语原稿缓存失败：{e}"))?;
         }
+        log(&tx, "日语识别原稿已存入应用缓存（可供下次复用），不会作为视频旁的字幕文件输出。".to_string());
     }
     stage(&tx, "翻译字幕", 0.38);
     let (translations, api_lines, hits) = translate(&cues, &cfg, &key, &cancel, &tx)?;
@@ -707,6 +718,13 @@ pub fn run_job(input: PathBuf, cfg: Config, key: String, reuse: bool, cancel: Ar
     if cfg.format == "bilingual" || cfg.format == "both" {
         fs::write(&bi_path, render_bilingual(&cues, &translations)).map_err(|e| format!("写入双语字幕失败：{e}"))?;
         outputs.push(OutputFile { label: "双语".into(), path: bi_path });
+    }
+    // Migrate the visible intermediate created by versions <=2.6.1 only after
+    // requested outputs have been written successfully. Never touch arbitrary .srt files.
+    if let (Some(old), Some(cache)) = (legacy_sidecar, source_cache) {
+        if old.is_file() && cache.is_file() && fs::read(&old).ok() == fs::read(&cache).ok() {
+            if fs::remove_file(&old).is_ok() { log(&tx, "旧版遗留在视频旁的日语中间字幕已移入应用缓存。".to_string()); }
+        }
     }
     let _ = fs::remove_dir_all(&work);
     stage(&tx, "完成", 1.0);

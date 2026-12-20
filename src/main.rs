@@ -659,6 +659,22 @@ fn main() -> eframe::Result<()> {
         let _ = std::fs::write(log_path, lines.lock().unwrap().join("\n"));
         std::process::exit(if result.is_ok() { 0 } else { 1 });
     }
+    if let Some(pos) = args.iter().position(|a| a == "--output-test") {
+        let input = args.get(pos + 1).cloned().unwrap_or_default();
+        let format = args.get(pos + 2).cloned().unwrap_or_else(|| "zh".into());
+        let log_path = args.get(pos + 3).cloned().unwrap_or_else(|| "jpai-output-test.txt".into());
+        let mut cfg = Config::load(); cfg.format = format; cfg.model = "mock-model".into(); cfg.quality_mode = "standard".into(); cfg.chunk_size = 4;
+        if let Ok(endpoint) = std::env::var("JPAI_TEST_ENDPOINT") { cfg.endpoint = endpoint; }
+        let key = std::env::var("JPAI_TEST_KEY").unwrap_or_else(|_| "mock-key".into());
+        let work = std::env::var_os("JPAI_OUTPUT_TEST_WORK").map(PathBuf::from).unwrap_or_else(|| config::app_dir().join("output-test"));
+        let _ = std::fs::create_dir_all(&work);
+        let (tx, rx) = mpsc::channel::<JobUpdate>();
+        let result = core::run_job(PathBuf::from(input), cfg, key, true, Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(None)), tx);
+        let lines: Vec<String> = rx.try_iter().map(|u| format!("[{}] {}", u.kind, u.message)).collect();
+        let text = format!("{}\nRESULT {:?}", lines.join("\n"), result);
+        let _ = std::fs::write(log_path, text);
+        std::process::exit(if result.is_ok() { 0 } else { 1 });
+    }
     let options = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_inner_size([980.0, 760.0]).with_min_inner_size([860.0, 620.0]).with_title("JpAi 字幕工坊"), ..Default::default() };
     eframe::run_native("JpAi Studio", options, Box::new(|cc| Ok(Box::new(Studio::new(cc)))))
 }
@@ -681,6 +697,6 @@ mod tests {
     }
     #[test]
     fn version_and_hashes() {
-        assert_eq!(config::VERSION, "2.6.1"); assert_eq!(core::sha256(b"abc").len(), 64); assert!(updater::human_size(1073741824).contains("GB"));
+        assert_eq!(config::VERSION, "2.6.2"); assert_eq!(core::sha256(b"abc").len(), 64); assert!(updater::human_size(1073741824).contains("GB"));
     }
 }
