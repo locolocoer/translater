@@ -524,3 +524,23 @@ target because the bundled runtime's numpy is 1.26.
   Existing native_runtime_dir without this exact runner is not ready and auto
   provisioning replaces it. OSS/GitHub URLs moved to native/v2 and
   native-runtime-v2 so v2.6.x still pinned to v1 remains consistent.
+
+## 16. Partial PCM salvage for damaged source audio (v2.7.1)
+
+- Reproduced from a 69-minute real MP4 whose AAC stream became corrupt near
+  181s. ffmpeg 6.1.1 emitted numerous AAC decode errors and interpreted a bad
+  frame as 23 channels; mono conversion failed in auto_aresample with
+  “Rematrix is needed between 23 channels and mono” and `Invalid argument`.
+  `-err_detect ignore_err`, `-fflags +discardcorrupt`, `aac_fixed`, and seeking
+  past 181s did not recover usable audio. Diagnostic PyAV/FFmpeg libs62 also
+  emitted overwhelmingly bad frames with only a few isolated stereo frames
+  after 180s, not a reliable continuous alternative for production.
+- extract_audio now reads actual PCM before rejection. On ffmpeg non-zero exit,
+  valid RIFF/WAVE with >=1s of time-aligned PCM is retained and a warning is
+  written to the job. Normal successes and short failures unchanged.
+- Real failed-source test via GUI extraction code: exit 0, 5,800,204-byte WAV,
+  extracted duration 181.25s; warning states decoded 03:01 / source 01:09:16,
+  ffmpeg code -22, subtitles only cover beginning. JobResult.warning propagates
+  to a persistent amber result card, not just the job log.
+- Scope: this is a transparent partial-result fallback for irrecoverably
+  damaged audio, not a claim that subtitles cover the entire video.

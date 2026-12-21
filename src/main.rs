@@ -421,7 +421,7 @@ impl Studio {
         }
         if let Some(r) = &self.result {
             ui.add_space(10.0);
-            egui::Frame::new().fill(GREEN_SOFT).corner_radius(12).inner_margin(14).show(ui, |ui| {
+            egui::Frame::new().fill(if r.warning.is_some() { AMBER_SOFT } else { GREEN_SOFT }).corner_radius(12).inner_margin(14).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("已生成 {} 条 · {:.1}s", r.cues, r.seconds)).size(13.0).color(GREEN).strong());
@@ -430,6 +430,7 @@ impl Studio {
                         for o in r.outputs.iter().rev() { if ui.add(secondary(&o.label)).clicked() { reveal(&o.path); } }
                     });
                 });
+                if let Some(warning) = &r.warning { ui.add_space(4.0); ui.label(RichText::new(format!("⚠ {warning}")).size(12.0).color(AMBER)); }
             });
         }
         if self.page == Page::Studio && self.auto_checked == false { self.auto_checked = true; if self.draft.auto_check_updates { self.start_check(false); } }
@@ -626,7 +627,7 @@ fn main() -> eframe::Result<()> {
         let input = args.get(pos + 1).cloned().unwrap_or_default();
         let log_path = args.get(pos + 2).cloned().unwrap_or_else(|| "jpai-extract-log.txt".into());
         let cfg = Config::load();
-        let work = config::app_dir().join("extract-test"); let _ = std::fs::create_dir_all(&work);
+        let work = std::env::var_os("JPAI_EXTRACT_TEST_WORK").map(PathBuf::from).unwrap_or_else(|| config::app_dir().join("extract-test")); let _ = std::fs::create_dir_all(&work);
         let (tx, rx) = mpsc::channel::<JobUpdate>();
         let result = core::extract_audio(&cfg, Path::new(&input), &work, &AtomicBool::new(false), &Mutex::new(None), &tx);
         let mut lines: Vec<String> = rx.try_iter().map(|u| format!("{:.3} {}", u.progress, u.message)).collect();
@@ -705,6 +706,6 @@ mod tests {
     }
     #[test]
     fn version_and_hashes() {
-        assert_eq!(config::VERSION, "2.7.0"); assert_eq!(core::sha256(b"abc").len(), 64); assert!(updater::human_size(1073741824).contains("GB"));
+        assert_eq!(config::VERSION, "2.7.1"); assert_eq!(core::sha256(b"abc").len(), 64); assert!(updater::human_size(1073741824).contains("GB"));
     }
 }

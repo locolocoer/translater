@@ -22,7 +22,7 @@ impl JobUpdate {
 #[derive(Clone, Debug)]
 pub struct OutputFile { pub label: String, pub path: PathBuf }
 #[derive(Clone, Debug, Default)]
-pub struct JobResult { pub cues: usize, pub api_lines: usize, pub cache_hits: usize, pub reused: bool, pub seconds: f32, pub outputs: Vec<OutputFile> }
+pub struct JobResult { pub cues: usize, pub api_lines: usize, pub cache_hits: usize, pub reused: bool, pub seconds: f32, pub outputs: Vec<OutputFile>, pub warning: Option<String> }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Cue { pub number: String, pub timing: String, pub lines: Vec<String> }
 
@@ -281,13 +281,36 @@ pub(crate) fn extract_audio(cfg: &Config, input: &Path, work: &Path, cancel: &At
     let status = child.wait().map_err(|e| e.to_string())?;
     *child_pid.lock().unwrap() = None;
     if cancel.load(Ordering::Relaxed) { return Err("已取消".into()); }
-    if !status.success() || !wav.is_file() || fs::metadata(&wav).map(|m| m.len()).unwrap_or(0) < 3200 {
+    let decoded = wav_decoded_seconds(&wav);
+    if !status.success() {
+        // Damaged AAC frames can be decoded as an impossible channel layout;
+        // keep valid PCM written before the fault, but mark the task visibly.
+        if let Some(seconds) = decoded.filter(|s| *s >= 1.0) {
+            let message = format!("音轨只成功解码了 {} / {}（源音频流中途损坏，ffmpeg 退出码 {}）。本次识别与字幕仅覆盖前 {}，之后没有音频；建议修复或更换源文件后重跑。", clock(seconds), if total > 0.0 { clock(total) } else { "未知总时长".into() }, status.code().unwrap_or(-1), clock(seconds));
+            let _ = fs::write(work.join("audio.warning.txt"), &message);
+            log(tx, format!("警告：{message}"));
+            stage(tx, format!("音轨部分可用 · 已解码 {}", clock(seconds)), 0.16);
+            return Ok(wav);
+        }
+    }
+    if !status.success() || !wav.is_file() || decoded.unwrap_or(0.0) <= 0.0 {
         let detail = fs::read_to_string(&logpath).unwrap_or_default();
         let tail: String = detail.chars().rev().take(240).collect::<String>().chars().rev().collect();
         return Err(format!("提取音轨失败：{}", tail.trim()));
     }
     stage(tx, "音轨提取完成", 0.16);
     Ok(wav)
+}
+
+fn wav_decoded_seconds(path: &Path) -> Option<f64> {
+    let mut bytes = vec![0u8; 4096]; let mut file = fs::File::open(path).ok()?; let n = file.read(&mut bytes).ok()?; let bytes = &bytes[..n];
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" { return None; }
+    let data = bytes.windows(4).position(|b| b == b"data")?; if data + 8 > bytes.len() { return None; }
+    let declared = u32::from_le_bytes([bytes[data + 4], bytes[data + 5], bytes[data + 6], bytes[data + 7]]) as u64;
+    let available = fs::metadata(path).ok()?.len().saturating_sub((data + 8) as u64);
+    let pcm_bytes = declared.min(available);
+    // ffmpeg writes mono 16kHz signed 16-bit PCM (32,000 bytes/second).
+    Some((pcm_bytes / 2) as f64 / 16000.0)
 }
 
 fn timestamp_seconds(v: &str) -> Option<f64> {
@@ -730,9 +753,10 @@ pub fn run_job(input: PathBuf, cfg: Config, key: String, reuse: bool, cancel: Ar
             if fs::remove_file(&old).is_ok() { log(&tx, "旧版遗留在视频旁的日语中间字幕已移入应用缓存。".to_string()); }
         }
     }
+    let warning = fs::read_to_string(work.join("audio.warning.txt")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let _ = fs::remove_dir_all(&work);
     stage(&tx, "完成", 1.0);
-    Ok(JobResult { cues: cues.len(), api_lines, cache_hits: hits, reused, seconds: started.elapsed().as_secs_f32(), outputs })
+    Ok(JobResult { cues: cues.len(), api_lines, cache_hits: hits, reused, seconds: started.elapsed().as_secs_f32(), outputs, warning })
 }
 
 fn chrono_stamp() -> String {
