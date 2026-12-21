@@ -544,3 +544,15 @@ target because the bundled runtime's numpy is 1.26.
   to a persistent amber result card, not just the job log.
 - Scope: this is a transparent partial-result fallback for irrecoverably
   damaged audio, not a claim that subtitles cover the entire video.
+
+## 17. Reset stale job view when selecting a new input (v2.7.2)
+
+- Live UI inspection after a failed/damaged-source attempt showed the filename
+  had changed to a new video while the AI log still showed the previous job's
+  587 chars ending at ClearVoice chunk 2/7; no runner process remained and the
+  start button was enabled. FilePicked cleared input/result/error but not
+  job_log/status/progress, creating the appearance that switching never
+  completed.
+- Picking a new input now clears all visible previous-job state immediately.
+  The Replace button is disabled while a job is running (tooltip asks to cancel
+  or wait), preventing late old-job updates from being shown against new input.

@@ -212,7 +212,12 @@ impl Studio {
         }
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                Bg::FilePicked(p) => { self.input = Some(p); self.error = None; self.result = None; }
+                Bg::FilePicked(p) => {
+                    // A new input starts a fresh visible job state. Keeping the previous
+                    // file's log here made it look as if the selection had not switched.
+                    self.input = Some(p); self.error = None; self.result = None;
+                    self.job_log.clear(); self.status.clear(); self.progress = 0.0;
+                }
                 Bg::SwDirPicked(p) => { self.draft.superwhisper_dir = p.to_string_lossy().into(); }
                 Bg::JobDone(result) => {
                     self.job_rx = None;
@@ -359,7 +364,11 @@ impl Studio {
             if let Some(p) = &self.input {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| { ui.label(RichText::new(p.file_name().unwrap_or_default().to_string_lossy()).size(15.0).strong()); ui.label(RichText::new(p.to_string_lossy()).size(11.0).color(SUB)); });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { if ui.add(secondary("更换")).clicked() { self.pick_video(); } });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let change = ui.add_enabled(!self.running, secondary("更换"));
+                        if !self.running && change.clicked() { self.pick_video(); }
+                        if self.running { change.on_disabled_hover_text("当前任务仍在运行；请先取消或等待完成，再更换输入文件"); }
+                    });
                 });
                 let p = self.input.as_ref().unwrap();
                 if p.extension().map(|x| x.eq_ignore_ascii_case("srt")).unwrap_or(false) {
@@ -706,6 +715,6 @@ mod tests {
     }
     #[test]
     fn version_and_hashes() {
-        assert_eq!(config::VERSION, "2.7.1"); assert_eq!(core::sha256(b"abc").len(), 64); assert!(updater::human_size(1073741824).contains("GB"));
+        assert_eq!(config::VERSION, "2.7.2"); assert_eq!(core::sha256(b"abc").len(), 64); assert!(updater::human_size(1073741824).contains("GB"));
     }
 }
