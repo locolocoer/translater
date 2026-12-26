@@ -109,6 +109,8 @@ fn translate_user(cfg: &Config, texts: &[String], before: &[String], after: &[St
 }
 const TRANSLATE_SYSTEM: &str = "You are a professional Japanese-to-Simplified-Chinese subtitle translator. The user sends a JSON object: glossary (optional names/honorifics mappings), context_before and context_after (read-only neighboring Japanese lines for understanding), and lines (the target subtitle lines in order). Translate ONLY every string in lines. context_before/context_after must never appear in the output. Reply ONLY with a valid JSON array of strings, exactly one natural concise subtitle translation per target line, same order and count; no notes, no markdown, no romanization. Preserve meaning, tone, register, relationships, humor, profanity and ambiguity; do not sanitize, add plot or weaken the original. Avoid literal Japanese word order in Chinese. Keep character names and honorifics consistent using glossary and surrounding dialogue. If a line is ambiguous, choose the most likely reading from context without adding explanation.";
 const REVIEW_SYSTEM: &str = "You are a senior subtitle translation reviewer. The user sends a JSON object with read-only neighboring Japanese lines, the target Japanese lines, and a draft Chinese translation array. Check every draft against its source and context for mistranslation, omissions, added information, wrong speaker or subject, honorifics, names, tone, unnatural or overly literal Chinese, and terminology consistency. Make only justified edits; when uncertain prefer the faithful draft over inventing details. Preserve every joke, register, profanity or ambiguity; do not sanitize. Return ONLY a JSON array of strings with one final Simplified Chinese subtitle per target line, same order and count, no notes or markdown.";
+const AUTO_TRANSLATE_SYSTEM: &str = "You are a professional subtitle translator. Translate every subtitle line into natural, concise Simplified Chinese. The source may be Japanese, English, Korean or another non-Chinese language; detect it from the source and context. The user sends a JSON object: glossary (optional terminology mappings), read-only context_before/context_after neighboring lines, and target lines in order. Translate ONLY every string in lines; context must never appear in the output. Reply ONLY with a valid JSON array of exactly one translation per target line, same order and count, no notes or markdown. Preserve meaning, tone, names, numbers, register and ambiguity; do not add plot or omit facts. Use idiomatic Simplified Chinese rather than literal word order.";
+const AUTO_REVIEW_SYSTEM: &str = "You are a senior subtitle translation reviewer for translations into Simplified Chinese from any source language. The user sends read-only neighboring source lines, target source lines and a draft Chinese translation array. Check every draft against its source and context for mistranslation, omissions, additions, wrong speaker, names, numbers, tone and terminology consistency. Make only justified corrections; when uncertain keep the faithful draft. Reply ONLY with a valid JSON array of final Simplified Chinese subtitles, exactly one per target line, same order and count, no notes or markdown.";
 fn review_user(cfg: &Config, texts: &[String], before: &[String], after: &[String], draft: &[String]) -> Result<String, String> {
     let glossary = normalized_glossary(cfg);
     serde_json::to_string_pretty(&serde_json::json!({"glossary": glossary, "context_before": before, "context_after": after, "lines": texts, "draft": draft})).map_err(|e| e.to_string())
@@ -116,11 +118,11 @@ fn review_user(cfg: &Config, texts: &[String], before: &[String], after: &[Strin
 
 /// Translate one fixed-size batch. Context is read-only; if a structured batch
 /// response fails, retry each target with the other target lines as context.
-fn translate_batch(cfg: &Config, key: &str, texts: &[String], before: &[String], after: &[String], tx: &Sender<JobUpdate>) -> Result<Vec<String>, String> {
+fn translate_batch_with_prompt(cfg: &Config, key: &str, texts: &[String], before: &[String], after: &[String], tx: &Sender<JobUpdate>, system_prompt: &str) -> Result<Vec<String>, String> {
     let user = translate_user(cfg, texts, before, after)?;
     let mut last_err = String::new();
     for attempt in 0..3 {
-        match request_array(cfg, key, &cfg.model, TRANSLATE_SYSTEM, &user) {
+        match request_array(cfg, key, &cfg.model, system_prompt, &user) {
             Ok(v) => return Ok(v),
             Err(e) => { last_err = e; log(tx, format!("翻译请求失败（第 {} 次）：{}", attempt + 1, last_err)); if attempt < 2 { std::thread::sleep(Duration::from_millis(700 * (attempt as u64 + 1))); } }
         }
@@ -132,7 +134,7 @@ fn translate_batch(cfg: &Config, key: &str, texts: &[String], before: &[String],
             let mut ctx_before = before.to_vec(); ctx_before.extend(texts[..i].iter().cloned());
             let mut ctx_after = texts[i + 1..].to_vec(); ctx_after.extend(after.iter().cloned());
             let u = translate_user(cfg, std::slice::from_ref(&texts[i]), &ctx_before, &ctx_after)?;
-            let mut one = request_array(cfg, key, &cfg.model, TRANSLATE_SYSTEM, &u)?;
+            let mut one = request_array(cfg, key, &cfg.model, system_prompt, &u)?;
             if one.len() != 1 { return Err(last_err); }
             singles.extend(one.drain(..));
         }
@@ -141,12 +143,18 @@ fn translate_batch(cfg: &Config, key: &str, texts: &[String], before: &[String],
     log(tx, format!("翻译失败，已重试：{}", last_err));
     Err(last_err)
 }
-fn review_batch(cfg: &Config, key: &str, texts: &[String], before: &[String], after: &[String], draft: &[String]) -> Result<Vec<String>, String> {
+fn translate_batch(cfg: &Config, key: &str, texts: &[String], before: &[String], after: &[String], tx: &Sender<JobUpdate>) -> Result<Vec<String>, String> {
+    translate_batch_with_prompt(cfg, key, texts, before, after, tx, TRANSLATE_SYSTEM)
+}
+fn review_batch_with_prompt(cfg: &Config, key: &str, texts: &[String], before: &[String], after: &[String], draft: &[String], system_prompt: &str) -> Result<Vec<String>, String> {
     let user = review_user(cfg, texts, before, after, draft)?;
-    request_array(cfg, key, &cfg.review_model, REVIEW_SYSTEM, &user)
+    request_array(cfg, key, &cfg.review_model, system_prompt, &user)
+}
+fn review_batch(cfg: &Config, key: &str, texts: &[String], before: &[String], after: &[String], draft: &[String]) -> Result<Vec<String>, String> {
+    review_batch_with_prompt(cfg, key, texts, before, after, draft, REVIEW_SYSTEM)
 }
 
-fn translate(cues: &[Cue], cfg: &Config, key: &str, cancel: &AtomicBool, tx: &Sender<JobUpdate>) -> Result<(Vec<String>, usize, usize), String> {
+fn translate_with_mode(cues: &[Cue], cfg: &Config, key: &str, cancel: &AtomicBool, tx: &Sender<JobUpdate>, system_prompt: &str, review_prompt: &str, cache_pass: &str, progress_base: f32, progress_span: f32) -> Result<(Vec<String>, usize, usize), String> {
     let mut cache = load_cache();
     let mut out: Vec<String> = vec![String::new(); cues.len()];
     let mut api_lines = 0usize;
@@ -165,7 +173,7 @@ fn translate(cues: &[Cue], cfg: &Config, key: &str, cancel: &AtomicBool, tx: &Se
         let before = sources[start.saturating_sub(4)..start].to_vec();
         let after = sources[end..(end + 3).min(total)].to_vec();
         let batch_context = serde_json::to_string(&(&before, &texts, &after)).unwrap_or_default();
-        let keys: Vec<String> = texts.iter().map(|t| cache_key(cfg, t, &batch_context, "final")).collect();
+        let keys: Vec<String> = texts.iter().map(|t| cache_key(cfg, t, &batch_context, cache_pass)).collect();
         let batch_no = start / chunk_size + 1;
         if keys.iter().all(|k| cache.contains_key(k)) {
             for (offset, k) in keys.iter().enumerate() { out[start + offset] = cache.get(k).cloned().unwrap_or_default(); hits += 1; }
@@ -174,7 +182,7 @@ fn translate(cues: &[Cue], cfg: &Config, key: &str, cancel: &AtomicBool, tx: &Se
             continue;
         }
         log(tx, format!("━━ 第 {batch_no}/{total_batches} 批 · {}–{} 条 · 模型 {} ━━", start + 1, end, cfg.model));
-        let draft = translate_batch(cfg, key, &texts, &before, &after, tx)?;
+        let draft = translate_batch_with_prompt(cfg, key, &texts, &before, &after, tx, system_prompt)?;
         api_lines += texts.len();
         let mut shown = String::from("【初译】\n");
         for (offset, (src, dst)) in texts.iter().zip(draft.iter()).enumerate() {
@@ -182,15 +190,15 @@ fn translate(cues: &[Cue], cfg: &Config, key: &str, cancel: &AtomicBool, tx: &Se
         }
         log(tx, shown);
         let final_texts = if cfg.quality_mode == "precise" {
-            stage(tx, format!("审校 {end} / {total}"), 0.42 + 0.53 * (end as f32 / total.max(1) as f32));
+            stage(tx, format!("审校 {end} / {total}"), progress_base + progress_span * (end as f32 / total.max(1) as f32));
             log(tx, format!("正在审校第 {batch_no} 批 · 模型 {}", cfg.review_model));
-            match review_batch(cfg, key, &texts, &before, &after, &draft) {
+            match review_batch_with_prompt(cfg, key, &texts, &before, &after, &draft, review_prompt) {
                 Ok(reviewed) => { api_lines += texts.len(); reviewed }
                 Err(e) => {
                     log(tx, format!("审校模型不可用：{e}"));
                     // A reasoner model may be unavailable on a compatible endpoint.
                     // Retry once with the normal chat model, otherwise keep drafts.
-                    match review_batch(&Config { review_model: cfg.model.clone(), ..cfg.clone() }, key, &texts, &before, &after, &draft) {
+                    match review_batch_with_prompt(&Config { review_model: cfg.model.clone(), ..cfg.clone() }, key, &texts, &before, &after, &draft, review_prompt) {
                         Ok(reviewed) => { log(tx, format!("已改用 {} 审校", cfg.model)); api_lines += texts.len(); reviewed }
                         Err(e) => { log(tx, format!("审校失败，保留初译：{e}")); draft.clone() },
                     }
@@ -216,11 +224,19 @@ fn translate(cues: &[Cue], cfg: &Config, key: &str, cancel: &AtomicBool, tx: &Se
         }
         save_cache(&cache);
         start = end;
-        stage(tx, format!("翻译 {start} / {total}"), 0.42 + 0.53 * (start as f32 / total.max(1) as f32));
+        stage(tx, format!("翻译 {start} / {total}"), progress_base + progress_span * (start as f32 / total.max(1) as f32));
     }
-    if hits == total && total > 0 { stage(tx, "已命中本地缓存", 0.95); }
+    if hits == total && total > 0 { stage(tx, "已命中本地缓存", progress_base + progress_span * 0.95); }
     log(tx, format!("翻译完成：{} 条，模型输出 {} 条次，缓存命中 {} 条。", total, api_lines, hits));
     Ok((out, api_lines, hits))
+}
+
+fn translate(cues: &[Cue], cfg: &Config, key: &str, cancel: &AtomicBool, tx: &Sender<JobUpdate>) -> Result<(Vec<String>, usize, usize), String> {
+    translate_with_mode(cues, cfg, key, cancel, tx, TRANSLATE_SYSTEM, REVIEW_SYSTEM, "final", 0.42, 0.53)
+}
+
+fn translate_directory_cues(cues: &[Cue], cfg: &Config, key: &str, cancel: &AtomicBool, tx: &Sender<JobUpdate>, progress_base: f32, progress_span: f32) -> Result<(Vec<String>, usize, usize), String> {
+    translate_with_mode(cues, cfg, key, cancel, tx, AUTO_TRANSLATE_SYSTEM, AUTO_REVIEW_SYSTEM, "srt-directory-auto-v1", progress_base, progress_span)
 }
 
 fn kill_tree(pid: u32) {
@@ -759,6 +775,132 @@ pub fn run_job(input: PathBuf, cfg: Config, key: String, reuse: bool, cancel: Ar
     Ok(JobResult { cues: cues.len(), api_lines, cache_hits: hits, reused, seconds: started.elapsed().as_secs_f32(), outputs, warning })
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct SrtBatchSummary {
+    pub found: usize, pub already_chinese: usize, pub generated_skipped: usize,
+    pub translated: usize, pub failed: usize, pub outputs: Vec<PathBuf>, pub failures: Vec<String>,
+}
+
+fn srt_name_tag(path: &Path) -> String {
+    path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase().rsplit('.').next().unwrap_or("").to_string()
+}
+
+fn protected_chinese_output(path: &Path) -> bool {
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+    let tag = stem.rsplit('.').next().unwrap_or("");
+    tag == "zh" || tag.starts_with("zh-") || tag.starts_with("zh_") || matches!(tag, "chs" | "cht" | "zho" | "chi")
+}
+
+/// Chinese target in the source directory. Replace a trailing language tag
+/// such as `.ja` / `.en-US` with `.zh`; otherwise append `.zh`.
+pub fn chinese_srt_target(source: &Path) -> Option<PathBuf> {
+    let stem = source.file_stem()?.to_str()?;
+    let parent = source.parent()?;
+    let lower = stem.to_ascii_lowercase();
+    let new_stem = match lower.rsplit_once('.') {
+        Some((base, tag)) if !base.is_empty() && (2..=12).contains(&tag.len())
+            && tag.chars().all(|c| c.is_ascii_alphabetic() || c == '-')
+            && tag.chars().any(|c| c.is_ascii_alphabetic()) => format!("{base}.zh"),
+        _ => format!("{stem}.zh"),
+    };
+    Some(parent.join(format!("{new_stem}.srt")))
+}
+
+fn decode_srt_bytes(bytes: &[u8]) -> Result<(String, &'static str), String> {
+    if bytes.starts_with(&[0xff, 0xfe]) {
+        let units: Vec<u16> = bytes[2..].chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+        return String::from_utf16(&units).map(|s| (s, "UTF-16 LE")).map_err(|e| format!("UTF-16解码失败：{e}"));
+    }
+    if bytes.starts_with(&[0xfe, 0xff]) {
+        let units: Vec<u16> = bytes[2..].chunks_exact(2).map(|b| u16::from_be_bytes([b[0], b[1]])).collect();
+        return String::from_utf16(&units).map(|s| (s, "UTF-16 BE")).map_err(|e| format!("UTF-16解码失败：{e}"));
+    }
+    let without_bom = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+    if let Ok(s) = std::str::from_utf8(without_bom) { return Ok((s.to_string(), "UTF-8")); }
+    Err("不是有效的 UTF-8 / UTF-16 文本（可能是 Shift_JIS/GBK 等旧编码）；请先转换为 UTF-8，未写入乱码字幕".into())
+}
+
+/// Conservative script-based check used to avoid paying to translate files
+/// that are already Chinese. Any kana/hangul or non-Han alphabetic text makes
+/// the subtitle non-Chinese. A `.ja`/`.jp` filename tag also marks kanji-only
+/// Japanese subtitles as non-Chinese.
+pub fn subtitle_looks_chinese(path: &Path, text: &str) -> bool {
+    let tag = srt_name_tag(path);
+    if matches!(tag.as_str(), "ja" | "jp" | "ja-jp") { return false; }
+    let (mut han, mut kana, mut hangul, mut other) = (0usize, 0usize, 0usize, 0usize);
+    let mut in_tag = false;
+    for c in text.chars() {
+        if c == '<' || c == '{' { in_tag = true; continue; }
+        if c == '>' || c == '}' { in_tag = false; continue; }
+        if in_tag { continue; }
+        if ('\u{3040}'..='\u{30ff}').contains(&c) { kana += 1; }
+        else if ('\u{ac00}'..='\u{d7af}').contains(&c) { hangul += 1; }
+        else if ('\u{4e00}'..='\u{9fff}').contains(&c) { han += 1; }
+        else if c.is_alphabetic() { other += 1; }
+    }
+    kana == 0 && hangul == 0 && han >= 2 && han >= other * 2
+}
+
+fn collect_srt_files(root: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut result = Vec::new(); let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = fs::read_dir(&dir).map_err(|e| format!("读取目录 {} 失败：{e}", dir.display()))?;
+        for entry in entries {
+            let entry = match entry { Ok(e) => e, Err(e) => return Err(format!("读取目录项失败：{e}")) };
+            let path = entry.path(); let ft = match entry.file_type() { Ok(t) => t, Err(_) => continue };
+            if ft.is_dir() { stack.push(path); }
+            else if ft.is_file() && path.extension().map(|x| x.eq_ignore_ascii_case("srt")).unwrap_or(false) { result.push(path); }
+        }
+    }
+    result.sort_by(|a, b| a.to_string_lossy().to_ascii_lowercase().cmp(&b.to_string_lossy().to_ascii_lowercase()));
+    Ok(result)
+}
+
+/// Recursively find .srt files, skip generated/Chinese ones, translate all
+/// other languages to Simplified Chinese and write `<name>.zh.srt` beside the
+/// original. One bad file is recorded and does not abort the directory.
+pub fn run_srt_directory_job(root: &Path, cfg: &Config, key: &str, cancel: &AtomicBool, tx: &Sender<JobUpdate>) -> Result<SrtBatchSummary, String> {
+    if !root.is_dir() { return Err(format!("字幕目录不存在或不是文件夹：{}", root.display())); }
+    if key.trim().is_empty() { return Err("请先配置 DeepSeek API Key".into()); }
+    stage(tx, "递归扫描 SRT 文件…", 0.02);
+    let files = collect_srt_files(root)?;
+    let mut summary = SrtBatchSummary { found: files.len(), ..Default::default() };
+    log(tx, format!("扫描目录：{}；递归发现 {} 个 .srt 文件。", root.display(), files.len()));
+    if files.is_empty() { stage(tx, "没有发现 SRT 文件", 1.0); return Ok(summary); }
+    let total = files.len();
+    for (i, path) in files.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) { return Err("已取消".into()); }
+        let base = 0.04 + 0.94 * i as f32 / total as f32; let span = 0.94 / total as f32;
+        let rel = path.strip_prefix(root).unwrap_or(path);
+        if protected_chinese_output(path) { summary.generated_skipped += 1; log(tx, format!("跳过〔中文输出/双语文件〕{rel:?}")); continue; }
+        stage(tx, format!("检查 {}/{} · {}", i + 1, total, rel.display()), base);
+        let bytes = match fs::read(path) { Ok(b) => b, Err(e) => { summary.failed += 1; let m = format!("读取失败：{e}"); log(tx, format!("失败 {rel:?}：{m}")); summary.failures.push(format!("{}：{m}", path.display())); continue; } };
+        let (text, encoding) = match decode_srt_bytes(&bytes) { Ok(x) => x, Err(e) => { summary.failed += 1; log(tx, format!("失败 {rel:?}：{e}")); summary.failures.push(format!("{}：{e}", path.display())); continue; } };
+        let cues = parse_srt(&text);
+        if cues.is_empty() { summary.failed += 1; let m = "不是有效 SRT 或字幕为空"; log(tx, format!("失败 {rel:?}：{m}")); summary.failures.push(format!("{}：{m}", path.display())); continue; }
+        if subtitle_looks_chinese(path, &text) {
+            summary.already_chinese += 1; log(tx, format!("跳过〔已是中文〕{rel:?} · {} 条 · {encoding}", cues.len())); continue;
+        }
+        let Some(target) = chinese_srt_target(path) else { summary.failed += 1; summary.failures.push(format!("{}：无法生成目标文件名", path.display())); continue; };
+        if target.as_path() == path.as_path() { summary.failed += 1; summary.failures.push(format!("{}：目标路径与源文件冲突", path.display())); continue; }
+        log(tx, format!("开始翻译 {rel:?} · {} 条 · {encoding} → {}", cues.len(), target.file_name().unwrap_or_default().to_string_lossy()));
+        match translate_directory_cues(&cues, cfg, key, cancel, tx, base, span) {
+            Ok((translations, _, _)) => {
+                let rendered = render_zh(&cues, &translations);
+                match fs::write(&target, rendered) {
+                    Ok(()) => { summary.translated += 1; summary.outputs.push(target.clone()); log(tx, format!("已保存 {}", target.display())); }
+                    Err(e) => { summary.failed += 1; let m = format!("写入失败：{e}"); log(tx, format!("失败 {rel:?}：{m}")); summary.failures.push(format!("{}：{m}", path.display())); }
+                }
+            }
+            Err(e) if e == "已取消" => return Err(e),
+            Err(e) => { summary.failed += 1; log(tx, format!("翻译失败 {rel:?}：{e}")); summary.failures.push(format!("{}：{e}", path.display())); }
+        }
+    }
+    stage(tx, format!("目录处理完成 · 翻译 {} · 已有中文 {} · 失败 {}", summary.translated, summary.already_chinese, summary.failed), 1.0);
+    log(tx, format!("目录完成：发现 {}，新翻译并保存 {}，已是中文 {}，跳过中文命名 {}，失败 {}。", summary.found, summary.translated, summary.already_chinese, summary.generated_skipped, summary.failed));
+    Ok(summary)
+}
+
 fn chrono_stamp() -> String {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
     format!("{secs}")
@@ -809,5 +951,21 @@ mod tests {
         assert_eq!(parse_super_region("[VAD 0003/0123] 30.00s --> 45.50s", "[VAD "), Some((3, 123, 45.5)));
         assert_eq!(parse_super_region("[GAP 0002] 60.00s --> 68.00s", "[GAP "), Some((2, 0, 68.0)));
         assert_eq!(parse_super_region("unrelated", "[VAD "), None);
+    }
+    #[test]
+    fn srt_directory_language_detection_and_target_names() {
+        assert!(subtitle_looks_chinese(Path::new("movie.srt"), "1\n00:00:01,000 --> 00:00:02,000\n你好，今天过得怎么样？"));
+        assert!(!subtitle_looks_chinese(Path::new("movie.srt"), "1\n00:00:01,000 --> 00:00:02,000\nこんにちは、元気ですか？"));
+        assert!(!subtitle_looks_chinese(Path::new("movie.srt"), "1\n00:00:01,000 --> 00:00:02,000\nHello, how are you?"));
+        // A kanji-only Japanese cue can rely on its truthful language filename tag.
+        assert!(!subtitle_looks_chinese(Path::new("movie.ja.srt"), "1\n00:00:01,000 --> 00:00:02,000\n了解"));
+        assert!(subtitle_looks_chinese(Path::new("movie.srt"), "1\n00:00:01,000 --> 00:00:02,000\n了解"));
+        assert_eq!(chinese_srt_target(Path::new("D:/sub/a.ja.srt")).unwrap(), PathBuf::from("D:/sub/a.zh.srt"));
+        assert_eq!(chinese_srt_target(Path::new("D:/sub/a.en-US.srt")).unwrap(), PathBuf::from("D:/sub/a.zh.srt"));
+        assert_eq!(chinese_srt_target(Path::new("D:/sub/a.srt")).unwrap(), PathBuf::from("D:/sub/a.zh.srt"));
+        assert_eq!(chinese_srt_target(Path::new("D:/sub/a.v2.srt")).unwrap(), PathBuf::from("D:/sub/a.v2.zh.srt"));
+        assert!(protected_chinese_output(Path::new("D:/sub/a.zh.srt")));
+        assert!(protected_chinese_output(Path::new("D:/sub/a.zh-ja.srt")));
+        assert!(!protected_chinese_output(Path::new("D:/sub/a.ja.srt")));
     }
 }

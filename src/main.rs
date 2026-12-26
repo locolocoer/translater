@@ -30,7 +30,7 @@ const AMBER: Color32 = Color32::from_rgb(166, 100, 12);
 const AMBER_SOFT: Color32 = Color32::from_rgb(255, 246, 229);
 
 #[derive(Clone, Copy, PartialEq)]
-enum Page { Studio, Settings }
+enum Page { Studio, SrtBatch, Settings }
 
 enum Bg {
     JobDone(Result<JobResult, String>), FilePicked(PathBuf),
@@ -39,6 +39,7 @@ enum Bg {
     UpdateProgress(u64, u64, String), UpdateReady(Result<PathBuf, String>),
     DepsLoaded(Result<serde_json::Value, String>), DepsProgress(String, f32), DepsDone(Result<(), String>),
     NativeProgress(String, f32), NativeDone(Result<(), String>),
+    SrtDirPicked(PathBuf), SrtDone(Result<core::SrtBatchSummary, String>),
 }
 
 struct Studio {
@@ -51,6 +52,7 @@ struct Studio {
     show_deps: bool, deps_manifest: Option<serde_json::Value>, deps_busy: bool, deps_loading: bool,
     deps_status: String, deps_progress: f32, deps_cancel: Option<Arc<AtomicBool>>, saved_note: String,
     job_log: String, native_dl_busy: bool, native_dl_attempted: bool, native_dl_status: String, native_dl_progress: f32, native_dl_cancel: Option<Arc<AtomicBool>>,
+    srt_busy: bool, srt_progress: f32, srt_status: String, srt_log: String, srt_summary: Option<core::SrtBatchSummary>, srt_error: Option<String>, srt_cancel: Option<Arc<AtomicBool>>, srt_rx: Option<Receiver<JobUpdate>>,
 }
 
 fn font_setup(ctx: &egui::Context) {
@@ -99,7 +101,8 @@ impl Studio {
             update_checking: false, update_note: String::new(), offer: None, show_update: false, update_busy: false, update_progress: 0.0,
             update_status: String::new(), update_cancel: None, auto_checked: false, show_deps: false, deps_manifest: None, deps_busy: false,
             deps_loading: false, deps_status: String::new(), deps_progress: 0.0, deps_cancel: None, saved_note: String::new(), job_log: String::new(),
-            native_dl_busy: false, native_dl_attempted: false, native_dl_status: String::new(), native_dl_progress: 0.0, native_dl_cancel: None }
+            native_dl_busy: false, native_dl_attempted: false, native_dl_status: String::new(), native_dl_progress: 0.0, native_dl_cancel: None,
+            srt_busy: false, srt_progress: 0.0, srt_status: String::new(), srt_log: String::new(), srt_summary: None, srt_error: None, srt_cancel: None, srt_rx: None }
     }
     fn model_alias(&self) -> String { if self.using_native() && self.draft.native_model_alias() != "large-v3-turbo" { self.draft.native_model_alias().to_string() } else { self.draft.whisper_model.clone() } }
     fn selected_model(&self) -> Option<CatalogModel> { updater::catalog().into_iter().find(|m| m.alias() == self.draft.whisper_model) }
@@ -178,8 +181,35 @@ impl Studio {
             ctx.request_repaint();
         });
     }
+    fn pick_srt_directory(&self) {
+        let tx = self.tx.clone(); let ctx = self.ctx.clone().unwrap();
+        thread::spawn(move || {
+            let script = "Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description='选择包含 SRT 字幕的目录（会递归处理所有子目录）'; if($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK){[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); [Console]::Out.Write($d.SelectedPath)}";
+            let out = std::process::Command::new("powershell.exe").args(["-NoProfile", "-STA", "-Command", script]).creation_flags(0x08000000).stderr(std::process::Stdio::null()).output();
+            if let Ok(o) = out { let s = String::from_utf8_lossy(&o.stdout).trim().trim_matches('\u{feff}').to_string(); if !s.is_empty() { let _ = tx.send(Bg::SrtDirPicked(PathBuf::from(s))); } }
+            ctx.request_repaint();
+        });
+    }
+    fn start_srt_batch(&mut self) {
+        if self.srt_busy { return; }
+        if self.running { self.srt_error = Some("主任务仍在运行，请先取消或等待完成。".into()); return; }
+        let root = PathBuf::from(self.draft.srt_directory.trim());
+        if self.draft.srt_directory.trim().is_empty() || !root.is_dir() { self.srt_error = Some("请选择存在且可读取的 SRT 目录".into()); return; }
+        if self.api_key.trim().is_empty() { self.srt_error = Some("请先在设置中配置 DeepSeek API Key".into()); return; }
+        self.save_config();
+        self.srt_busy = true; self.srt_progress = 0.0; self.srt_status = "准备递归扫描…".into(); self.srt_log.clear(); self.srt_summary = None; self.srt_error = None;
+        let cancel = Arc::new(AtomicBool::new(false)); self.srt_cancel = Some(cancel.clone());
+        let cfg = self.draft.clone(); let key = self.api_key.trim().to_string();
+        let (jtx, jrx) = mpsc::channel::<JobUpdate>(); self.srt_rx = Some(jrx);
+        let tx = self.tx.clone(); let ctx = self.ctx.clone().unwrap();
+        thread::spawn(move || {
+            let result = core::run_srt_directory_job(&root, &cfg, &key, &cancel, &jtx);
+            let _ = tx.send(Bg::SrtDone(result)); ctx.request_repaint();
+        });
+    }
     fn start_job(&mut self) {
         if self.running { return; }
+        if self.srt_busy { self.error = Some("目录字幕翻译正在运行；请先等待完成或取消。".into()); return; }
         if self.using_native() && !self.draft.native_runtime_assets_ready() {
             self.native_dl_attempted = false;
             self.start_native_runtime_download();
@@ -210,6 +240,11 @@ impl Studio {
         for JobUpdate { kind, message, progress } in updates {
             if kind == "stage" { self.status = message; self.progress = progress; } else if kind == "log" { self.push_job_log(&message); }
         }
+        let srt_updates: Vec<JobUpdate> = self.srt_rx.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
+        for JobUpdate { kind, message, progress } in srt_updates {
+            if kind == "stage" { self.srt_status = message; self.srt_progress = progress; }
+            else if kind == "log" { self.push_srt_log(&message); }
+        }
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 Bg::FilePicked(p) => {
@@ -219,6 +254,15 @@ impl Studio {
                     self.job_log.clear(); self.status.clear(); self.progress = 0.0;
                 }
                 Bg::SwDirPicked(p) => { self.draft.superwhisper_dir = p.to_string_lossy().into(); }
+                Bg::SrtDirPicked(p) => { self.draft.srt_directory = p.to_string_lossy().into(); self.srt_error = None; self.srt_summary = None; self.srt_log.clear(); self.srt_progress = 0.0; self.srt_status.clear(); }
+                Bg::SrtDone(result) => {
+                    self.srt_rx = None; self.srt_busy = false; self.srt_cancel = None;
+                    match result {
+                        Ok(s) => { self.srt_progress = 1.0; self.srt_status = format!("完成 · 新翻译 {} · 已是中文 {} · 失败 {}", s.translated, s.already_chinese, s.failed); self.srt_summary = Some(s); }
+                        Err(e) if e == "已取消" => { self.srt_status = "目录翻译已取消".into(); self.srt_error = Some("已取消；已写完的文件会保留。".into()); }
+                        Err(e) => { self.srt_status = "目录翻译失败".into(); self.srt_error = Some(e); }
+                    }
+                }
                 Bg::JobDone(result) => {
                     self.job_rx = None;
                     self.running = false; self.progress = 1.0;
@@ -276,6 +320,16 @@ impl Studio {
             self.job_log.drain(..cut);
         }
     }
+    fn push_srt_log(&mut self, message: &str) {
+        let message = message.trim(); if message.is_empty() { return; }
+        if !self.srt_log.is_empty() { self.srt_log.push('\n'); }
+        self.srt_log.push_str(message); self.srt_log.push_str("\n\n");
+        const MAX: usize = 140_000;
+        if self.srt_log.len() > MAX {
+            let mut cut = self.srt_log.len() - MAX; while cut < self.srt_log.len() && !self.srt_log.is_char_boundary(cut) { cut += 1; }
+            self.srt_log.drain(..cut);
+        }
+    }
     fn sidebar(&mut self, root: &mut egui::Ui) {
         egui::Panel::left("sidebar").exact_size(168.0).frame(egui::Frame::new().fill(Color32::from_rgb(251, 251, 253)).inner_margin(egui::Margin::symmetric(14, 18))).show(root, |ui| {
             ui.horizontal(|ui| {
@@ -283,7 +337,7 @@ impl Studio {
             ui.vertical(|ui| { ui.label(RichText::new("JpAi").size(17.0).strong()); ui.label(RichText::new("字幕工坊").size(11.0).color(SUB)); });
             });
             ui.add_space(26.0);
-            for (page, text) in [(Page::Studio, "生成字幕"), (Page::Settings, "设置")] {
+            for (page, text) in [(Page::Studio, "生成字幕"), (Page::SrtBatch, "目录翻译"), (Page::Settings, "设置")] {
                 let selected = self.page == page;
                 let b = egui::Button::new(RichText::new(text).size(14.0).color(if selected { ACCENT } else { SUB })).fill(if selected { ACCENT_SOFT } else { Color32::TRANSPARENT }).stroke(Stroke::NONE).corner_radius(8).min_size(Vec2::new(140.0, 36.0));
                 if ui.add(b).clicked() { self.page = page; self.saved_note.clear(); }
@@ -444,6 +498,60 @@ impl Studio {
         }
         if self.page == Page::Studio && self.auto_checked == false { self.auto_checked = true; if self.draft.auto_check_updates { self.start_check(false); } }
     }
+    fn srt_batch_page(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| { ui.label(title("字幕目录翻译")); ui.label(RichText::new("递归扫描 SRT  ·  自动识别语言  ·  保留时间轴写回原目录").size(12.0).color(SUB)); });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let ok = !self.api_key.trim().is_empty();
+                ui.label(RichText::new(if ok { "● DeepSeek 已配置" } else { "● DeepSeek 未配置" }).size(11.0).color(if ok { GREEN } else { RED }));
+            });
+        });
+        ui.add_space(12.0);
+        card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("给定目录（包含全部子目录）").size(14.0).strong());
+            ui.horizontal(|ui| {
+                ui.add_enabled(!self.srt_busy, egui::TextEdit::singleline(&mut self.draft.srt_directory).desired_width(500.0).hint_text("选择存放 SRT 字幕的文件夹，例如 D:\\Subtitles"));
+                if ui.add_enabled(!self.srt_busy, secondary("浏览目录")).clicked() { self.pick_srt_directory(); }
+            });
+            ui.label(RichText::new("会递归查找所有 .srt：已是中文的文件跳过；其他语言交给上方 DeepSeek 配置翻译为简体中文，并在原文件旁写入同名 .zh.srt，保留原字幕的时间轴且不修改源文件。已是 .zh / .zh-ja 等中文输出的文件跳过，避免重复翻译。").size(11.0).color(SUB));
+            ui.add_space(5.0);
+            if self.srt_busy {
+                ui.add(egui::ProgressBar::new(self.srt_progress.clamp(0.0, 1.0)).fill(ACCENT).text(format!("{}   {}%", self.srt_status, (self.srt_progress * 100.0) as u32)));
+                if ui.add(secondary("取消")).clicked() { if let Some(c) = &self.srt_cancel { c.store(true, Ordering::Relaxed); } }
+            } else {
+                ui.horizontal(|ui| {
+                    if ui.add(primary("开始扫描并翻译")).clicked() { self.start_srt_batch(); }
+                    ui.label(RichText::new("每个文件使用现有 DeepSeek 模型、上下文、术语表、质量模式与缓存；单文件失败不会中断其他文件。").size(11.0).color(SUB));
+                });
+            }
+            if let Some(e) = &self.srt_error { ui.add_space(5.0); ui.label(RichText::new(e).size(13.0).color(RED)); }
+        });
+        if let Some(s) = &self.srt_summary {
+            ui.add_space(10.0);
+            egui::Frame::new().fill(if s.failed > 0 { AMBER_SOFT } else { GREEN_SOFT }).corner_radius(12).inner_margin(14).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(format!("扫描 {} 个 SRT · 新翻译 {} · 已是中文 {} · 跳过中文输出 {} · 失败 {}", s.found, s.translated, s.already_chinese, s.generated_skipped, s.failed)).size(13.0).color(if s.failed > 0 { AMBER } else { GREEN }).strong());
+                if !s.outputs.is_empty() {
+                    ui.add_space(3.0);
+                    ui.label(RichText::new(format!("已写回原目录 {} 份中文字幕：", s.outputs.len())).size(12.0).color(SUB));
+                    for p in s.outputs.iter().take(6) { ui.label(RichText::new(p.display().to_string()).size(11.0).color(SUB)); }
+                    if s.outputs.len() > 6 { ui.label(RichText::new(format!("… 另有 {} 份，详见下方日志", s.outputs.len() - 6)).size(11.0).color(SUB)); }
+                }
+                for f in s.failures.iter().take(4) { ui.label(RichText::new(format!("失败：{f}")).size(11.0).color(RED)); }
+            });
+        }
+        if !self.srt_log.is_empty() || self.srt_busy {
+            ui.add_space(10.0);
+            card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| { ui.label(RichText::new("目录翻译日志").size(15.0).strong()); if self.srt_busy { ui.spinner(); ui.label(RichText::new(&self.srt_status).size(11.0).color(ACCENT)); } });
+                egui::ScrollArea::vertical().id_salt("srt-batch-log").max_height(290.0).auto_shrink([false, false]).stick_to_bottom(self.srt_busy).show(ui, |ui| {
+                    ui.add(egui::Label::new(RichText::new(&self.srt_log).size(12.0)).wrap());
+                });
+            });
+        }
+    }
     fn settings_page(&mut self, ui: &mut egui::Ui) {
         ui.label(title("设置"));
         ui.add_space(6.0);
@@ -596,13 +704,13 @@ impl eframe::App for Studio {
                 ui.set_max_width(760.0);
                 ui.vertical_centered(|ui| {
                     ui.allocate_ui_with_layout(Vec2::new(720.0, ui.available_height()), egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                        if self.page == Page::Studio { self.studio_page(ui); } else { self.settings_page(ui); }
+                        match self.page { Page::Studio => self.studio_page(ui), Page::SrtBatch => self.srt_batch_page(ui), Page::Settings => self.settings_page(ui) }
                     });
                 });
             });
         });
         self.modals(&ctx);
-        if self.running || self.deps_busy || self.update_busy || self.update_checking || self.deps_loading || self.native_dl_busy { self.schedule_repaint(&ctx); }
+        if self.running || self.srt_busy || self.deps_busy || self.update_busy || self.update_checking || self.deps_loading || self.native_dl_busy { self.schedule_repaint(&ctx); }
     }
 }
 
@@ -693,6 +801,19 @@ fn main() -> eframe::Result<()> {
         let _ = std::fs::write(log_path, text);
         std::process::exit(if result.is_ok() { 0 } else { 1 });
     }
+    if let Some(pos) = args.iter().position(|a| a == "--srt-dir-test") {
+        let root = PathBuf::from(args.get(pos + 1).cloned().unwrap_or_default());
+        let log_path = args.get(pos + 2).cloned().unwrap_or_else(|| "jpai-srt-dir-test.txt".into());
+        let mut cfg = Config::load(); cfg.model = "mock-model".into(); cfg.quality_mode = "standard".into(); cfg.chunk_size = 4;
+        if let Ok(endpoint) = std::env::var("JPAI_TEST_ENDPOINT") { cfg.endpoint = endpoint; }
+        let key = std::env::var("JPAI_TEST_KEY").unwrap_or_else(|_| "mock-key".into());
+        let (tx, rx) = mpsc::channel::<JobUpdate>();
+        let result = core::run_srt_directory_job(&root, &cfg, &key, &AtomicBool::new(false), &tx);
+        let mut lines: Vec<String> = rx.try_iter().map(|u| format!("[{}] {}", u.kind, u.message)).collect();
+        lines.push(format!("RESULT {:?}", result));
+        let _ = std::fs::write(log_path, lines.join("\n"));
+        std::process::exit(if result.is_ok() { 0 } else { 1 });
+    }
     let options = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_inner_size([980.0, 760.0]).with_min_inner_size([860.0, 620.0]).with_title("JpAi 字幕工坊"), ..Default::default() };
     eframe::run_native("JpAi Studio", options, Box::new(|cc| Ok(Box::new(Studio::new(cc)))))
 }
@@ -715,6 +836,6 @@ mod tests {
     }
     #[test]
     fn version_and_hashes() {
-        assert_eq!(config::VERSION, "2.7.2"); assert_eq!(core::sha256(b"abc").len(), 64); assert!(updater::human_size(1073741824).contains("GB"));
+        assert_eq!(config::VERSION, "2.8.0"); assert_eq!(core::sha256(b"abc").len(), 64); assert!(updater::human_size(1073741824).contains("GB"));
     }
 }

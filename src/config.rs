@@ -55,6 +55,7 @@ pub struct Config {
     pub superwhisper_dir: String,
     pub native_runtime_dir: String,
     pub native_model: String,
+    pub srt_directory: String,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -74,6 +75,7 @@ impl Default for Config {
             superwhisper_dir: r"D:\baidudown\AI视频中文字幕生成工具\SuperWhisper\SuperWhisper".into(),
             native_runtime_dir: String::new(),
             native_model: "large-v3-turbo".into(),
+            srt_directory: String::new(),
         }
     }
 }

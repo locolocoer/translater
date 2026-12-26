@@ -1,6 +1,6 @@
 [package]
 name = "jpai-studio"
-version = "2.7.2"
+version = "2.8.0"
 edition = "2021"
 build = "build.rs"
 description = "JpAi Studio — native Rust Japanese/English video subtitle desktop app"
